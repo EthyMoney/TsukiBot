@@ -628,27 +628,31 @@ test('watchdog dropped-batches still fires when every report throws', async () =
   assert.ok(state.errors.filter(m => /check failed: connection refused/.test(m)).length >= 4);
 });
 
-test('watchdog debounces each condition to once per UTC day', async () => {
+test('watchdog debounces each condition for 24 hours, across UTC midnight', async () => {
   const { insights, state } = setup({
     reports: makeReports({ getRecentRateLimits: { ratelimited: '2', last_seen: ago(30) } })
   });
 
   let alerts = await insights.checkWatchdog();
   assert.deepEqual(alerts.map(a => a.key), ['rate-limited']);
-  assert.equal(insights.debounceState().fired['rate-limited'], '2026-08-19');
+  assert.equal(insights.debounceState().fired['rate-limited'], '2026-08-19T09:00:00.000Z');
 
   alerts = await insights.checkWatchdog();
-  assert.deepEqual(alerts, [], 'same condition, same day: silent');
+  assert.deepEqual(alerts, [], 'same condition, minutes later: silent');
 
-  // 23:59 the same UTC day: still silent.
-  state.clock = new Date('2026-08-19T23:59:00Z');
+  // Past midnight UTC (18:00 Central) the same 429 is still in the 24 h window: still silent.
+  state.clock = new Date('2026-08-20T00:01:00Z');
+  assert.deepEqual(await insights.checkWatchdog(), [], 'UTC midnight does not reset the debounce');
+
+  // A minute short of 24 h: still silent.
+  state.clock = new Date('2026-08-20T08:59:00Z');
   assert.deepEqual(await insights.checkWatchdog(), []);
 
-  // Past midnight UTC: fires again.
-  state.clock = new Date('2026-08-20T00:01:00Z');
+  // 24 h after the first alert: may fire again.
+  state.clock = new Date('2026-08-20T09:00:00Z');
   alerts = await insights.checkWatchdog();
   assert.deepEqual(alerts.map(a => a.key), ['rate-limited']);
-  assert.equal(insights.debounceState().fired['rate-limited'], '2026-08-20');
+  assert.equal(insights.debounceState().fired['rate-limited'], '2026-08-20T09:00:00.000Z');
 
   insights.resetDebounce();
   assert.deepEqual(insights.debounceState(), { fired: {}, lastDropped: null });
@@ -664,7 +668,7 @@ test('watchdog checks run in order and independently', async () => {
   });
   const { insights, state } = setup({ telemetry, reports });
   await insights.checkWatchdog();                 // baseline for the drop counter (and today's debounce)
-  state.clock = new Date('2026-08-20T09:00:00Z'); // next day: everything may fire again
+  state.clock = new Date('2026-08-20T09:00:00Z'); // 24 h later: everything may fire again
   telemetry.stats.dropped = 1;
   const alerts = await insights.checkWatchdog();
   // dropped-batches first because it needs no SQL; latency skipped because its query failed.
@@ -682,7 +686,7 @@ test('buildWatchdogEmbed has one field per alert and colors by severity', () => 
   assert.equal(warning.fields.length, 1);
   assert.match(warning.fields[0].name, /CoinGecko rate limited/);
   assert.equal(warning.fields[0].value, 'three calls');
-  assert.match(warning.footer.text, /fires once per condition per day/);
+  assert.match(warning.footer.text, /at most once per condition every 24 h/);
 
   const critical = insights.buildWatchdogEmbed([
     { key: 'rate-limited', severity: 'warning', title: 'A', detail: 'a' },

@@ -180,11 +180,6 @@ function projectCredits(monthToDate, perDay, date) {
   return num(monthToDate) + num(perDay) * utcDaysRemaining(date);
 }
 
-/** The UTC calendar date a timestamp falls on, the unit the watchdog debounces by. */
-function utcDateKey(date) {
-  return date.toISOString().slice(0, 10);
-}
-
 /** Two-level merge of plain objects, so a caller can override one threshold without restating the rest. */
 function mergeConfig(base, override) {
   const out = { ...base };
@@ -679,11 +674,15 @@ function createInsights({
 
   const w = resolved.watchdog;
   let lastDropped = null;          // writer drop count at the previous check; null until the first
-  const fired = new Map();         // condition key -> UTC date it last fired
+  // condition key -> ISO time it last fired. A rolling 24 h cooldown, not a calendar day: the
+  // checks look back 24 h, so a per-day reset (UTC midnight is 18:00 in Central time) re-reported
+  // the same single 429 an hour after the first alert.
+  const fired = new Map();
+  const COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
   /**
    * Evaluates every condition and returns the ones that are tripped and have not
-   * already fired today. Marking happens here, not on send, so two callers in
+   * fired in the last 24 hours. Marking happens here, not on send, so two callers in
    * the same minute cannot both get the same alert.
    *
    * With force, every tripped condition is returned regardless of the debounce
@@ -695,16 +694,17 @@ function createInsights({
    */
   async function checkWatchdog({ force = false } = {}) {
     const at = now();
-    const today = utcDateKey(at);
     const alerts = [];
 
-    // Entries from earlier days are spent; drop them so the map never grows past the key count.
-    if (!force) for (const [key, day] of fired) if (day !== today) fired.delete(key);
+    const cooling = (key) => fired.has(key) && at.getTime() - Date.parse(fired.get(key)) < COOLDOWN_MS;
+
+    // Expired entries are spent; drop them so the map never grows past the key count.
+    if (!force) for (const key of [...fired.keys()]) if (!cooling(key)) fired.delete(key);
 
     const raise = (key, severity, title, detail) => {
       if (!force) {
-        if (fired.get(key) === today) return;
-        fired.set(key, today);
+        if (cooling(key)) return;
+        fired.set(key, at.toISOString());
       }
       alerts.push({ key, severity, title, detail });
     };
@@ -839,7 +839,7 @@ function createInsights({
       .setTitle('⚠️ Usage watchdog')
       .setColor(critical ? COLOR_CRITICAL : COLOR_WARNING)
       .setDescription(`${list.length} condition${list.length === 1 ? '' : 's'} tripped.`)
-      .setFooter({ text: 'TsukiBot telemetry watchdog · fires once per condition per day' })
+      .setFooter({ text: 'TsukiBot telemetry watchdog · fires at most once per condition every 24 h' })
       .setTimestamp();
     for (const alert of list.slice(0, 25)) {
       embed.addFields({
