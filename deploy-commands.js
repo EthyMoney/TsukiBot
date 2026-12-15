@@ -268,7 +268,11 @@ const commands = [
     .addSubcommand(s => s.setName('show').setDescription('Show your portfolio value and 24h change.'))
     .addSubcommand(s => s.setName('set').setDescription('Set (or remove, with amount 0) how much of a coin you hold.')
       .addStringOption(o => o.setName('coin').setDescription('Coin ticker or name').setRequired(true).setAutocomplete(true))
-      .addNumberOption(o => o.setName('amount').setDescription('How much you hold (0 removes it)').setRequired(true)))
+      .addNumberOption(o => o.setName('amount').setDescription('How much you hold (0 removes it)').setRequired(true).setMinValue(0))
+      .addNumberOption(o => o.setName('cost').setDescription('Average purchase price in USD per coin').setMinValue(0)))
+    .addSubcommand(s => s.setName('remove').setDescription('Remove a holding, including delisted assets.')
+      .addStringOption(o => o.setName('coin').setDescription('Saved coin').setRequired(true).setAutocomplete(true)))
+    .addSubcommand(s => s.setName('export').setDescription('Download a private CSV of your holdings and price coverage.'))
     .addSubcommand(s => s.setName('clear').setDescription('Remove every holding from your portfolio.')),
 
   new SlashCommandBuilder()

@@ -1407,41 +1407,24 @@ async function ensureHoldingsTable() {
 }
 
 async function setHolding(interaction, coinInput, amount) {
+  const user = interaction.user.id;
+  if (amount === 0) return interaction.editReply(await personal.removeHolding(dbPool, user, coinInput));
+  if (!market.validPrice(amount)) return interaction.editReply('Provide a positive holding amount.');
+  const matches = assets().matches(coinInput);
+  if (matches.length > 1) return interaction.editReply(ambiguity(matches));
   const coin = await resolveCoin(coinInput);
-  if (!coin) {
-    await interaction.editReply(await coinNotFoundMessage(coinInput, { interaction, command: 'portfolio' }));
-    return;
-  }
-
-  // An amount of zero is the natural way to say "I no longer hold this", so treat it as a removal.
-  if (amount === 0) {
-    await dbPool.query('DELETE FROM tsukibot.holdings WHERE user_id = $1 AND coin_id = $2;', [interaction.user.id, coin.id]);
-    await interaction.editReply(`Removed **${coin.symbol.toUpperCase()}** from your portfolio.`);
-    return;
-  }
-  if (!(amount > 0)) {
-    await interaction.editReply('Please provide an amount greater than zero (or exactly 0 to remove a holding).');
-    return;
-  }
-
-  const countResult = await dbPool.query('SELECT COUNT(*) FROM tsukibot.holdings WHERE user_id = $1;', [interaction.user.id]);
-  if (Number(countResult.rows[0].count) >= MAX_HOLDINGS_PER_USER) {
-    const existing = await dbPool.query('SELECT 1 FROM tsukibot.holdings WHERE user_id = $1 AND coin_id = $2;', [interaction.user.id, coin.id]);
-    if (existing.rows.length === 0) {
-      await interaction.editReply(`You already track ${MAX_HOLDINGS_PER_USER} coins, which is the maximum. Remove one first with \`/portfolio set amount:0\`.`);
-      return;
-    }
-  }
-
-  await dbPool.query(
-    `INSERT INTO tsukibot.holdings (user_id, coin_id, symbol, coin_name, amount)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (user_id, coin_id) DO UPDATE SET amount = $5, symbol = $3, coin_name = $4;`,
-    [interaction.user.id, coin.id, coin.symbol.toUpperCase(), coin.name, amount]
-  );
-
-  const value = coin.current_price != null ? formatUsd(coin.current_price * amount) : 'n/a';
-  await interaction.editReply(`Set **${amount} ${coin.symbol.toUpperCase()}** in your portfolio — currently worth **${value}**.`);
+  if (!coin) return interaction.editReply(await coinNotFoundMessage(coinInput, { interaction, command: 'portfolio' }));
+  const cost = interaction.options.getNumber('cost');
+  const stored = await jobs.transaction(dbPool, 'holdings:' + user, async db => {
+    const count = await db.query('SELECT count(*) FROM tsukibot.holdings WHERE user_id=$1 AND coin_id<>$2', [user,coin.id]);
+    if (Number(count.rows[0].count) >= MAX_HOLDINGS_PER_USER) return false;
+    await db.query(`INSERT INTO tsukibot.holdings(user_id,coin_id,symbol,coin_name,amount,cost_usd)
+      VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,coin_id) DO UPDATE SET
+      amount=$5,symbol=$3,coin_name=$4,cost_usd=coalesce($6,tsukibot.holdings.cost_usd)`,
+    [user,coin.id,coin.symbol.toUpperCase(),coin.name,amount,cost]);
+    return true;
+  });
+  return interaction.editReply(stored ? `Set ${amount} ${assetLabel(coin)} · ${market.money(coin.current_price * amount)} · ${quoteAge(coin)}` : 'Holding limit reached. Use /portfolio remove.');
 }
 
 // Renders the portfolio chart page to a PNG buffer via the existing puppeteer cluster.
@@ -1449,16 +1432,17 @@ async function setHolding(interaction, coinInput, amount) {
 async function renderPortfolioChart(payload) {
   if (!cluster) return null;
 
+  if (renderBusy()) return null;
   const id = stashPortfolioChart(payload);
   const url = `http://127.0.0.1:${devMode ? 8086 : 8080}/portfolio/${id}`;
-
   try {
     const card = await cluster.execute(url, async ({ page, data }) => {
       // Portrait and full-page: the card's height varies with how many holdings there are.
       await page.setViewport({ width: 520, height: 390, deviceScaleFactor: 2 });
       // 'load' rather than 'networkidle0': the page is entirely inline CSS and SVG with no
       // subresources, and waiting for network idle on a page that makes no requests can stall.
-      await page.goto(data, { waitUntil: 'load', timeout: 15000 });
+      const response = await page.goto(data, { waitUntil: 'load', timeout: 15000 });
+      if (!response?.ok() || !await page.$('.hero')) throw new Error('Portfolio page unavailable');
       // Buffer.from: newer Node makes Puppeteer return a plain Uint8Array, which discord.js rejects.
       const shot = Buffer.from(await page.screenshot({ type: 'png' }));
       // Release the page's memory before it goes back to the pool.
@@ -1497,7 +1481,7 @@ function weightedChange(priced, field) {
 
 async function showPortfolio(interaction) {
   const holdings = await dbPool.query(
-    'SELECT coin_id, symbol, coin_name, amount FROM tsukibot.holdings WHERE user_id = $1;',
+    'SELECT * FROM tsukibot.holdings WHERE user_id = $1 ORDER BY coin_id;',
     [interaction.user.id]
   );
 
@@ -1517,14 +1501,16 @@ async function showPortfolio(interaction) {
     // By coin_id for the same reason as alerts: symbols are not unique on CoinGecko.
     const coin = pricedById.get(row.coin_id);
     const amount = Number(row.amount);
-    if (!coin || coin.current_price == null) {
-      priced.push({ symbol: row.symbol, amount, value: null, change24h: null });
+    if (!market.fresh(coin, cacheUpdatedAt, maxQuoteAge)) {
+      priced.push({ symbol: row.symbol, id: row.coin_id, amount, value: null, change24h: null,
+        cost: row.cost_usd == null ? null : Number(row.cost_usd) * amount });
       continue;
     }
     const value = coin.current_price * amount;
     totalValue += value;
     priced.push({
-      symbol: row.symbol,
+      symbol: row.symbol, id: row.coin_id, observed: market.observed(coin,cacheUpdatedAt),
+      cost: row.cost_usd == null ? null : Number(row.cost_usd) * amount,
       amount,
       value,
       price: coin.current_price,
@@ -1538,14 +1524,18 @@ async function showPortfolio(interaction) {
   }
 
   priced.sort((a, b) => (b.value || 0) - (a.value || 0));
-
-  // Discord embeds render in a proportional font, so padding with spaces does nothing there.
-  // Everything tabular below therefore lives in a code block, which is the only way to get
-  // columns to actually line up. Lines are kept under ~34 characters so they do not wrap on a
-  // phone, which is what pushed "30d" onto its own line before.
-  // Discord embeds render in a proportional font, so padding with spaces does nothing there.
-  // The holdings table therefore lives in a code block, which is the only way to get columns
-  // to actually line up.
+  const covered = priced.filter(h => h.value != null);
+  const coverage = covered.length + '/' + priced.length + ' priced';
+  const basis = covered.filter(h => h.cost != null);
+  const profit = basis.reduce((n,h) => n + h.value - h.cost, 0);
+  const totalLabel = !covered.length ? 'Unavailable' : formatUsdAmount(totalValue);
+  const valueLabel = covered.length === priced.length ? 'Total value' : 'Priced subtotal';
+  if (interaction.options.getSubcommand() === 'export') {
+    const rows = priced.map(h => [h.id,h.symbol,h.amount,h.price,h.value,h.cost,h.cost == null || h.value == null ? null : h.value - h.cost,
+      h.observed && new Date(h.observed).toISOString()]);
+    return interaction.editReply({ content: coverage + ' · ' + valueLabel + ' ' + totalLabel,
+      files: [{ name: 'portfolio.csv', attachment: personal.csv([['ID','Asset','Amount','USD price','USD value','USD cost','Unrealized P/L','Observed UTC'], ...rows]) }] });
+  }
   const move = (pct) => pct == null ? '  --  ' : `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
 
   const symbolWidth = Math.max(4, ...priced.map(h => h.symbol.length));
@@ -1553,13 +1543,13 @@ async function showPortfolio(interaction) {
 
   const holdingBlocks = priced.map(holding => {
     if (holding.value == null) {
-      return `${holding.symbol.padEnd(symbolWidth)}  no price available`;
+      return holding.symbol + ' · ' + holding.id + ' · no fresh price';
     }
     const share = totalValue > 0 ? (holding.value / totalValue) * 100 : 0;
     // The @ price keeps full precision (sub-cent coins need it); the dollar value does not.
     return `${holding.symbol.padEnd(symbolWidth)} ${(share.toFixed(1) + '%').padStart(6)} ` +
       `${formatUsdAmount(holding.value).padStart(valueWidth)}\n` +
-      `  ${holding.amount} @ ${formatUsd(holding.price)}`;
+      `  ${holding.amount} @ ${market.money(holding.price)} · ${holding.id}`;
   });
 
   // Portfolio-level performance across every timeframe the cache carries.
@@ -1577,8 +1567,11 @@ async function showPortfolio(interaction) {
   // in text just prints the same figures twice a few pixels apart.
   const chartSlices = priced
     .filter(h => h.value != null && totalValue > 0)
-    .slice(0, 8)
     .map(h => ({ symbol: h.symbol, share: (h.value / totalValue) * 100, value: formatUsdAmount(h.value) }));
+  if (chartSlices.length > 8) {
+    const rest = chartSlices.splice(7);
+    chartSlices.push({ symbol: 'Other', share: rest.reduce((n,s) => n + s.share, 0) });
+  }
 
   let chart = null;
   if (chartSlices.length > 0 && timeframes.length > 0) {
@@ -1590,7 +1583,7 @@ async function showPortfolio(interaction) {
         amount: t.result.amount,
         amountLabel: formatUsdAmount(Math.abs(t.result.amount))
       })),
-      totalLabel: formatUsdAmount(totalValue)
+      totalLabel, valueLabel
     });
   }
 
@@ -1605,18 +1598,20 @@ async function showPortfolio(interaction) {
   }
   const hiddenCount = holdingBlocks.length - shown;
   const description = '```\n' + descriptionBody + '\n```' +
-    (hiddenCount > 0 ? `\n*…and ${hiddenCount} more holdings (the total below includes them).*` : '');
+    (hiddenCount > 0 ? `\n*…and ${hiddenCount} more holdings (download all rows with /portfolio export).*` : '');
 
   const embed = new EmbedBuilder()
-    .setTitle('Your portfolio')
+    .setTitle('Your portfolio · ' + coverage)
     .setDescription(description)
     .setColor(dayChange && dayChange.result.percent < 0 ? '#ff5a76' : '#2ee08a')
-    .setFooter({ text: 'Prices from the CoinGecko cache · only you can see this' })
-    .setTimestamp();
+    .setFooter({ text: 'CoinGecko · returns use current positions and available history · oldest included quote' });
+  if (covered.length) embed.setTimestamp(new Date(Math.min(...covered.map(h => h.observed))));
+  if (basis.length) embed.addFields({ name: 'Unrealized profit/loss · ' + basis.length + ' holdings with cost', value:
+    (profit < 0 ? '−' : '+') + formatUsdAmount(Math.abs(profit)) });
 
   if (chart) {
     // The chart carries the total and every timeframe, so the text only anchors the total.
-    embed.addFields({ name: 'Total value', value: '```\n' + formatUsdAmount(totalValue) + '\n```' });
+    embed.addFields({ name: valueLabel, value: totalLabel });
   }
   else {
     // No chart: the embed has to carry the performance table itself.
@@ -1627,9 +1622,9 @@ async function showPortfolio(interaction) {
       const amount = `${t.result.amount >= 0 ? '+' : '-'}${formatUsdAmount(Math.abs(t.result.amount))}`;
       return `${(t.label + ':').padEnd(5)}${percent.padStart(8)}${amount.padStart(amountWidth + 2)}`;
     }).join('\n');
-    const totalRow = `${'total:'.padEnd(5)}${formatUsdAmount(totalValue).padStart(amountWidth + 10)}`;
+    const totalRow = 'value: ' + totalLabel;
     embed.addFields({
-      name: 'Total value',
+      name: valueLabel,
       value: '```\n' + totalRow + '\n' + (performanceLines || 'no performance data') + '\n```'
     });
   }
@@ -1671,10 +1666,16 @@ async function showPortfolio(interaction) {
 }
 
 async function clearPortfolio(interaction) {
-  const result = await dbPool.query('DELETE FROM tsukibot.holdings WHERE user_id = $1;', [interaction.user.id]);
-  await interaction.editReply(result.rowCount > 0
-    ? `Cleared your portfolio (${result.rowCount} holding${result.rowCount === 1 ? '' : 's'} removed).`
-    : 'Your portfolio was already empty.');
+  const user = interaction.user.id;
+  const snapshot = async db => (await db.query('SELECT coin_id,xmin::text AS revision FROM tsukibot.holdings WHERE user_id=$1 ORDER BY coin_id', [user])).rows;
+  const before = await snapshot(dbPool);
+  if (!before.length) return interaction.editReply('Your portfolio is empty.');
+  return interaction.editReply(personal.confirmation(user, 'Clear portfolio', `Remove all ${before.length} holdings?`,
+    () => jobs.transaction(dbPool,'holdings:' + user, async db => {
+      if (JSON.stringify(before) !== JSON.stringify(await snapshot(db))) return 'Holdings changed. Review your portfolio first.';
+      await db.query('DELETE FROM tsukibot.holdings WHERE user_id=$1', [user]);
+      return 'Portfolio cleared.';
+    })));
 }
 
 
@@ -3679,7 +3680,9 @@ client.on('interactionCreate', async interaction => {
         const portfolioSub = opts.getSubcommand();
         if (portfolioSub === 'set') {
           await setHolding(interaction, opts.getString('coin'), opts.getNumber('amount'));
-        } else if (portfolioSub === 'show') {
+        } else if (portfolioSub === 'remove') {
+          await interaction.editReply(await personal.removeHolding(dbPool,author.id,opts.getString('coin')));
+        } else if (['show','export'].includes(portfolioSub)) {
           await showPortfolio(interaction);
         } else if (portfolioSub === 'clear') {
           await clearPortfolio(interaction);
