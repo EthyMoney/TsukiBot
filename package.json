@@ -38,13 +38,13 @@
   "homepage": "https://github.com/EthyMoney/TsukiBot#readme",
   "dependencies": {
     "@adraffy/ens-normalize": "^1.11.1",
-    "@anthropic-ai/sdk": "^1.12.0",
-    "ccxt": "4.5.83",
-    "chart.js": "^4.6.1",
+    "@anthropic-ai/sdk": "^1.21.0",
+    "ccxt": "4.5.97",
+    "chart.js": "^4.6.3",
     "discord.js": "^14.28.1",
     "express": "^5.3.0",
     "finnhub": "^2.0.16",
-    "jsdom": "^31.0.1",
+    "jsdom": "^31.3.0",
     "node-schedule": "^2.1.2",
     "pg": "^8.23.1",
     "picocolors": "^1.1.1",
@@ -52,7 +52,7 @@
     "puppeteer-cluster": "^0.25.0",
     "sharp": "^0.35.5",
     "topgg-autoposter": "^2.0.2",
-    "viem": "^2.43.0"
+    "viem": "^2.58.13"
   },
   "overrides": {
     "@top-gg/sdk": {
@@ -67,8 +67,8 @@
     "@electric-sql/pglite": "^0.5.0",
     "@eslint/eslintrc": "^3.3.7",
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.15.0",
-    "globals": "^17.14.0"
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   },
   "engines": {
     "node": ">=26.13.0",
