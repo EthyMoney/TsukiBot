@@ -77,6 +77,6 @@
   "allowScripts": {
     "bufferutil@4.1.0": true,
     "puppeteer@25.18.1": true,
-    "ccxt@4.5.83": true
+    "ccxt@4.5.97": true
   }
 }
