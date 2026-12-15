@@ -48,7 +48,7 @@ const OWNER_ONLY_COMMANDS = new Set(['usage']);
  * @returns {object}
  */
 function readKeys() {
-  const keysPath = path.join(__dirname, 'common', 'keys.api');
+  const keysPath = process.env.TSUKIBOT_KEYS_FILE || path.join(__dirname, 'common', 'keys.api');
   if (!fs.existsSync(keysPath)) return {};
   try {
     return JSON.parse(fs.readFileSync(keysPath, 'utf8'));
@@ -64,7 +64,7 @@ function loadToken() {
   const envToken = useDevToken ? process.env.TSUKIBOT_DEV_TOKEN : process.env.TSUKIBOT_TOKEN;
   if (envToken) return envToken;
 
-  const keysPath = path.join(__dirname, 'common', 'keys.api');
+  const keysPath = process.env.TSUKIBOT_KEYS_FILE || path.join(__dirname, 'common', 'keys.api');
   if (!fs.existsSync(keysPath)) {
     console.error('ERROR: common/keys.api not found. Set up your keys file first (see docs/How to set up keys file.txt).');
     process.exit(1);
@@ -102,12 +102,14 @@ const commands = [
   new SlashCommandBuilder()
     .setName('c')
     .setDescription('Generate a TradingView chart for a trading pair.')
-    .addStringOption(o => o.setName('query').setDescription('Pair + optional exchange/interval/indicators, e.g. "ethusd binance 4h rsi macd"').setRequired(true)),
+    .addStringOption(o => o.setName('query').setDescription('Pair + optional exchange/interval/indicators, e.g. "ethusd binance 4h rsi macd"').setRequired(true).setMaxLength(180))
+    .addBooleanOption(o => o.setName('private').setDescription('Only show the chart and controls to you')),
 
   new SlashCommandBuilder()
     .setName('cg')
     .setDescription('Get CoinGecko prices by ticker(s) or token contract address.')
-    .addStringOption(o => o.setName('coins').setDescription('Tickers ("btc eth") or one token contract address').setRequired(true)),
+    .addStringOption(o => o.setName('coins').setDescription('Tickers, exact IDs like id:bitcoin, or a contract address').setRequired(true))
+    .addStringOption(o => o.setName('network').setDescription('Optional contract network such as eth or base').setMaxLength(40)),
 
   new SlashCommandBuilder()
     .setName('price')
@@ -132,7 +134,11 @@ const commands = [
     .addStringOption(o => o.setName('symbol').setDescription('Stock ticker symbol, e.g. "AAPL"').setRequired(true)),
 
   new SlashCommandBuilder().setName('stats').setDescription('Show TsukiBot session statistics.'),
-  new SlashCommandBuilder().setName('help').setDescription('Get a link to the full TsukiBot commands guide.'),
+  new SlashCommandBuilder().setName('help').setDescription('Browse commands and see which features are available.')
+    .addStringOption(o => o.setName('topic').setDescription('Command name').setAutocomplete(true)),
+  new SlashCommandBuilder().setName('watchlist').setDescription('View your saved coins and manage your watchlist.'),
+  new SlashCommandBuilder().setName('privacy').setDescription('Review data use or start a deletion request.')
+    .addBooleanOption(o => o.setName('erase').setDescription('Request deletion of personal data after confirmation')),
   new SlashCommandBuilder().setName('fg').setDescription('Show the current crypto Fear & Greed index.'),
   new SlashCommandBuilder()
     .setName('funding')
@@ -243,7 +249,15 @@ const commands = [
         { name: 'Every 12 hours', value: '12h' },
         { name: 'Daily', value: 'daily' }
       ))
-      .addStringOption(o => o.setName('coins').setDescription('Coins to post, only for the "Prices for specific coins" option').setRequired(false)))
+      .addStringOption(o => o.setName('coins').setDescription('Coins for a price post, use id:bitcoin for an exact match').setMaxLength(200))
+      .addStringOption(o => o.setName('timezone').setDescription('Daily posts only. IANA time zone such as America/Chicago').setMaxLength(80))
+      .addStringOption(o => o.setName('at').setDescription('Daily posts only. Local time in HH:MM format').setMaxLength(5)))
+    .addSubcommand(s => s.setName('preview').setDescription('Preview a scheduled post.')
+      .addIntegerOption(o => o.setName('id').setDescription('Job ID from /schedule list').setRequired(true)))
+    .addSubcommand(s => s.setName('pause').setDescription('Pause a scheduled post.')
+      .addIntegerOption(o => o.setName('id').setDescription('Job ID from /schedule list').setRequired(true)))
+    .addSubcommand(s => s.setName('resume').setDescription('Resume a scheduled post.')
+      .addIntegerOption(o => o.setName('id').setDescription('Job ID from /schedule list').setRequired(true)))
     .addSubcommand(s => s.setName('list').setDescription('Show this server\'s scheduled posts.'))
     .addSubcommand(s => s.setName('delete').setDescription('Remove a scheduled post.')
       .addIntegerOption(o => o.setName('id').setDescription('Job ID (from /schedule list)').setRequired(true))),
@@ -269,14 +283,14 @@ const commands = [
 
   new SlashCommandBuilder()
     .setName('tag')
-    .setDescription('Create, view, list, or delete server image tags.')
+    .setDMPermission(false).setDescription('Create, view, list, or delete server image tags.')
     .addSubcommand(s => s.setName('view').setDescription('View a tag.')
-      .addStringOption(o => o.setName('name').setDescription('Tag name').setRequired(true)))
+      .addStringOption(o => o.setName('name').setDescription('Tag name').setMaxLength(48).setRequired(true)))
     .addSubcommand(s => s.setName('create').setDescription('Create a new tag.')
-      .addStringOption(o => o.setName('name').setDescription('Tag name').setRequired(true))
-      .addStringOption(o => o.setName('link').setDescription('Tag image/link URL').setRequired(true)))
+      .addStringOption(o => o.setName('name').setDescription('Tag name').setMaxLength(48).setRequired(true))
+      .addStringOption(o => o.setName('link').setDescription('Tag image/link URL').setMaxLength(1000).setRequired(true)))
     .addSubcommand(s => s.setName('delete').setDescription('Delete a tag.')
-      .addStringOption(o => o.setName('name').setDescription('Tag name').setRequired(true)))
+      .addStringOption(o => o.setName('name').setDescription('Tag name').setMaxLength(48).setRequired(true)))
     .addSubcommand(s => s.setName('list').setDescription('List all tags in this server.')),
 
   // Usage telemetry. The real gate is in the handler, which checks the application owner (or the
@@ -346,7 +360,9 @@ const commands = [
     .addSubcommand(s => s.setName('error-summary').setDescription('Build the daily error summary now: failures, the error log, and what to fix.'))
     .addSubcommand(s => s.setName('prune').setDescription('Permanently delete events older than a cutoff, after a confirmation button.')
       .addIntegerOption(o => o.setName('keep_days').setDescription('Keep events newer than this many days').setRequired(true).setMinValue(1).setMaxValue(3650))
-      .addBooleanOption(o => o.setName('confirm').setDescription('Skip the confirmation button and delete immediately'))),
+    )
+    .addSubcommand(s => s.setName('health').setDescription('Check service readiness and delivery backlog.'))
+    .addSubcommand(s => s.setName('revoke').setDescription('Sign out all dashboard sessions and expire login links.')),
 ].map(c => c.toJSON());
 
 // Split by where each command gets registered. `commands` remains the full set so drift tests can

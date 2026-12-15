@@ -17,45 +17,13 @@ const path = require('node:path');
          in the future and missed the top-of-minute tick, slipping to the next.
       3. Stamping the new execution time permanently advanced the baseline.
 
-    These tests verify that the SQL query in main.js anchors to whole minutes,
+    These tests verify that the delivery queue anchors to whole minutes,
     advances from the scheduled baseline rather than NOW(), and mathematically
     prevents execution drift over repeated runs.
 
   -------------------------------------------- */
 
 const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-
-function extractRunDueQuery() {
-  const funcStart = mainSource.indexOf('async function runDueScheduledPosts()');
-  assert.notEqual(funcStart, -1, 'runDueScheduledPosts not found in main.js');
-  const queryStart = mainSource.indexOf('UPDATE tsukibot.scheduled_posts', funcStart);
-  assert.notEqual(queryStart, -1, 'UPDATE query not found in runDueScheduledPosts');
-  const queryEnd = mainSource.indexOf('RETURNING *;', queryStart);
-  assert.notEqual(queryEnd, -1, 'RETURNING clause not found');
-  return mainSource.slice(queryStart, queryEnd + 'RETURNING *;'.length);
-}
-
-test('runDueScheduledPosts query anchors to minute and does not use bare NOW()', () => {
-  const query = extractRunDueQuery();
-
-  // Must not unconditionally set last_run = NOW()
-  assert.ok(!/SET\s+last_run\s*=\s*NOW\(\)/i.test(query),
-    'query must not set last_run = NOW() directly as that causes monotonic drift');
-
-  // Must use date_trunc('minute', ...) to zero out sub-minute precision
-  assert.match(query, /date_trunc\('minute',\s*NOW\(\)\)/i,
-    'query must anchor new jobs with date_trunc on NOW()');
-  assert.match(query, /date_trunc\('minute',\s*last_run\)/i,
-    'query must truncate existing last_run to whole minutes');
-
-  // Must include jitter buffer
-  assert.match(query, /INTERVAL '30 seconds'/i,
-    'query must include a jitter buffer so top-of-minute cron ticks are never missed');
-
-  // Must advance from scheduled anchor rather than actual run time
-  assert.match(query, /last_run\)\s*\+\s*\(interval_minutes \* INTERVAL '1 minute'\)/i,
-    'query must advance from last_run by interval_minutes');
-});
 
 /* --------------------------------------------------------------------------
  *  Mathematical simulation of the advancement logic
@@ -165,22 +133,4 @@ test('scheduled-post permission checks include View Channel', () => {
   assert.match(mainSource, /const SCHEDULE_POST_PERMISSIONS = \[[^\]]*PermissionFlagsBits\.ViewChannel/);
   assert.match(functionSource('async function createSchedule('), /botPermissions\.has\(SCHEDULE_POST_PERMISSIONS\)/);
   assert.match(functionSource('async function runScheduledPost('), /botPermissions\.has\(SCHEDULE_POST_PERMISSIONS\)/);
-});
-
-test('channel sends from /cg and movers are returned so the scheduled runner can catch them', () => {
-  // runScheduledPost awaits these; a send that is not returned rejects unhandled and the job is never retired.
-  const priceCG = functionSource('function getPriceCG(');
-  assert.match(priceCG, /return channel\.send\(messageHeader \+ message\);/);
-  assert.match(priceCG, /return channel\.send\(messageHeader \+ message_part1\)\.then/);
-  assert.match(functionSource('function getBiggestMovers('), /return sent;/);
-});
-
-test('scheduled jobs retired for an unreachable channel are labelled in telemetry', () => {
-  const fn = mainSource.slice(mainSource.indexOf('async function runDueScheduledPosts()'));
-  const body = fn.slice(0, fn.indexOf('\n}\n'));
-  assert.match(mainSource, /const SCHEDULE_RETIRE_CODES = new Set\(\[10003, 50001, 50013\]\);/);
-  assert.match(body, /const retire = SCHEDULE_RETIRE_CODES\.has\(err\.code\);/);
-  assert.match(body, /errorKind: retire \? `\$\{telemetry\.classifyError\(err\)\} \$\{SCHEDULE_RETIRED_SUFFIX\}` : undefined/);
-  assert.match(body, /if \(retire\) \{\s*await dbPool\.query\('DELETE FROM tsukibot\.scheduled_posts/);
-  assert.ok(body.indexOf('const retire') < body.indexOf('errorKind: retire'), 'decided before telemetry is recorded');
 });

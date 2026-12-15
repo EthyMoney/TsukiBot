@@ -79,9 +79,14 @@ const schedule = require('node-schedule');
 const pc = require('picocolors');
 
 // Read in and initialize all files
-let keys, pairs_CG_arr, metadata, tagsJSON;
+let keys, metadata, tagsJSON;
+let cacheUpdatedAt = 0, cmcUpdatedAt = 0, lastJobScan = 0, lastOwnerDM = 0, assetIndex;
 let dbReady = false;
+const maxQuoteAge = Math.max(60000,Number(process.env.MAX_QUOTE_AGE_MS) || 60 * 60000);
+const market = require('./src/market');
 const personal = require('./src/personal');
+const jobs = require('./src/jobs');
+const fetch = (url, init = {}) => globalThis.fetch(url, { signal: AbortSignal.timeout(15000), ...init });
 // The full CoinGecko coin list ({id, symbol, name} for every listed coin). Refreshed twice a day
 // for one credit, and it carries no market data, which is what lets autocomplete and coin id
 // resolution cover all ~18,000 coins while the market cache holds only the top few hundred.
@@ -93,7 +98,7 @@ const { AutoPoster } = require('topgg-autoposter');
 let poster;               // Will be initialized upon startup
 
 // Include API things
-const { Client, GatewayIntentBits, ShardClientUtil, ActivityType, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits, MessageFlags, ApplicationCommandOptionType, AttachmentBuilder } = require('discord.js');
+const { Client, GatewayIntentBits, ShardClientUtil, ActivityType, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits, MessageFlags, AttachmentBuilder } = require('discord.js');
 const ccxt = require('ccxt');
 const { CoinGeckoOnchainError, getApiConfig, isLikelyContractAddress, lookupOnchainToken } = require('./coingecko-onchain');
 const finnhub = require('finnhub');
@@ -109,12 +114,6 @@ chartServer();
 const apiApp = express();
 const apiAppPort = 3330;
 
-// Automatic color selector for embeds
-// fast-average-color-node v4 is ESM-only with no "require" export condition, so it cannot be
-// require()d from this CommonJS file. It is loaded with import() on first use instead.
-const colorAverager = {
-  getAverageColor: async (...args) => (await import('fast-average-color-node')).getAverageColor(...args)
-};
 
 // Puppeteer for interacting with the headless server and manipulating charts
 const { Cluster } = require('puppeteer-cluster');
@@ -130,10 +129,7 @@ let auto = true;
 let selectedKey = 0;
 let cacheUpdateRunning = false;
 let startupProgress = 0;
-let forexRates = {};
-
-// Spellcheck
-const didyoumean = require('didyoumean');
+let forexRates = { USD: 1 };
 
 // Usage telemetry. Split across three modules because the write path (hot, fire-and-forget) and the
 // read path (cold, admin-only, allowed to be slow) have opposite requirements, and the rendering is
@@ -287,9 +283,7 @@ function resolveUsageConfig(source) {
 const usageConfig = resolveUsageConfig(keys);
 setMonthlyCreditBudget(usageConfig.creditBudget);
 
-// Per-feature failure alerts. Features whose work finishes after the command returns (charts render
-// on the puppeteer cluster) report their own outcomes, because telemetry records those commands as
-// successful the moment they are queued. Dev mode logs instead of DMing anyone.
+// Feature alerts also track periodic renderer self-tests.
 const { createFeatureHealth } = require('./src/feature-health');
 const stockHint = require('./src/stock-hint');
 const featureHealth = createFeatureHealth({
@@ -310,6 +304,7 @@ const PORTFOLIO_CARD_FEATURE = 'portfolio card';
 // once the client is ready, so a port clash cannot take the bot down before it has logged in.
 const usageDashboard = createDashboard({
   secure: usageConfig.dashboard.publicUrl.startsWith('https://'),
+  readiness: () => dbReady && client.isReady() && Date.now() - cacheUpdatedAt <= maxQuoteAge,
   reports: telemetryReports,
   telemetry,
   getBudget: getMonthlyCreditBudget,
@@ -407,24 +402,27 @@ const reloaderCG = require('./getCoinsCG');
 // Shared formatting and string helpers. First extracted module of the main.js split: these are
 // pure functions with no dependency on the caches, Discord, or any API client.
 const {
-  abbreviateNumber, capitalizeFirstLetter, chunkString, formatUsd, formatUsdAmount,
-  isAlphaNumeric, numberWithCommas, sleep, trimDecimalPlaces, validURL
+  abbreviateNumber, chunkString, formatUsd, formatUsdAmount, numberWithCommas, sleep, trimDecimalPlaces
 } = require('./src/util/format');
 
-// ENS lookups, hex quantities and address checks, in place of web3.js (archived upstream).
-const { getEnsOwner, hexToNumber, isAddress } = require('./src/util/ethereum');
+const { getEnsOwner, resolveEns, hexToNumber, isAddress, hasKeccak } = require('./src/util/ethereum');
+if (!hasKeccak) {
+  console.warn('ETH address and ENS lookups disabled. This Node build lacks keccak-256. Install the official Node 26 LTS build.');
+}
 
 // Claude-backed features: prompts and requests, the /ask market tools, and chart explanation helpers.
 const ai = require('./src/ai');
-const { buildMarketTools, coinFacts, coinFactsText } = require('./src/ai-tools');
+const { buildMarketTools, coinFacts, coinFactsText, convertAmount } = require('./src/ai-tools');
 const chartAi = require('./src/ai-chart');
 const coinSuggest = require('./src/coin-suggest');
 const { redactSecrets, summarizeLogTail } = require('./src/error-log');
 
 // Donation and footer stuff
-const quote = 'Enjoying TsukiBot? Tell your friends!';
-const botInviteAdd = '\nAdd the bot to other servers by using  `/invite`  for the link  :)';
-const inviteLink = 'https://discordapp.com/oauth2/authorize?client_id=506918730790600704&scope=bot&permissions=268823664';
+function heatmapFile() {
+  const file = 'chartscreens/generated-charts/hmap.png';
+  if (!fs.existsSync(file) || Date.now() - fs.statSync(file).mtimeMs > maxQuoteAge) throw new Error('No fresh heatmap');
+  return { files: [{ attachment: file, name: 'hmap.png' }] };
+}
 
 // Scheduled Actions for normal operation
 if (!devMode) {
@@ -432,7 +430,8 @@ if (!devMode) {
   // bare unhandled rejection. The explicit arrow wrappers also stop node-schedule from passing its
   // fireDate in as the function's first argument.
   const scheduledTask = (name, task) => () => {
-    task().catch(err => {
+    if (!client.isReady() || (!dbReady && ['checkPriceAlerts','runDueScheduledPosts'].includes(name))) return;
+    task().then(() => { if (name === 'runDueScheduledPosts') lastJobScan = Date.now(); }).catch(err => {
       console.log(pc.red(`Scheduled task ${name} failed: ` + pc.cyan(err && err.message ? err.message : err)));
     });
   };
@@ -474,352 +473,52 @@ if (!devMode) {
 //------------------------------------------
 //------------------------------------------
 
-// Function for Coinbase Pro prices
-
-async function getPriceCoinbase(channel, coin1, coin2) {
-
-  let fail = false;
-  let tickerJSON = '';
-  if (typeof coin2 === 'undefined') {
-    coin2 = 'BTC';
-  }
-  // toLowerCase() ignores any argument and returns a non-empty string, so the last two terms here
-  // used to be unconditionally true: /price coinbase btc eth and btc usdc silently answered in USD.
-  if (coin2.toLowerCase() === 'usd' || coin1.toLowerCase() === 'btc' && (coin2.toLowerCase() !== 'gbp' &&
-    coin2.toLowerCase() !== 'eur' && coin2.toLowerCase() !== 'dai' && coin2.toLowerCase() !== 'eth' &&
-    coin2.toLowerCase() !== 'usdc')) {
-    coin2 = 'USD';
-  }
-
-  tickerJSON = await clientCoinbase.fetchTicker(coin1.toUpperCase() + '/' + coin2.toUpperCase()).catch(function () {
-    console.log(pc.red(pc.bold('Coinbase error: Ticker ' + pc.cyan(coin1.toUpperCase() + '/' + coin2.toUpperCase()) + ' not found!')));
-    channel.send('API Error:  Coinbase does not have market symbol __' + coin1.toUpperCase() + '/' + coin2.toUpperCase() + '__');
-    fail = true;
-  });
-  if (fail) {
-    //exit the function if ticker didn't exist, or api failed to respond
-    return;
-  }
-  let s = parseFloat(tickerJSON.last).toFixed(8);
-  s = trimDecimalPlaces(s);
-
-  let ans = '__Coinbase__ Price for **' + coin1.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' + s + ' ' + coin2.toUpperCase() + '` .';
-  channel.send(ans);
+async function sendRows(channel, header, rows) {
+  if (!rows.length) throw new Error('No rows to send');
+  for (const page of market.quotePages(header, rows)) await channel.send(page);
 }
 
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Coin Gecko prices
-
-async function getPriceCoinGecko(coin, coin2, channel, action, author) {
-
-  // The conversion command calls this with a null channel and handles its own output, so every
-  // user-facing send in here has to tolerate that. It previously crashed on the error paths.
-  const notify = (text) => {
-    if (channel) channel.send(text);
-  };
-
-  //don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning && !devMode) {
-    notify(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-    console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-    return null;
-  }
-
-  // determine whether or not the call was from the conversion command to determine if we need to return the values
-  let noSend = false;
-  if (action && action == 'convert') {
-    noSend = true;
-  }
-  let arr = [];
-  let data = [];
-
-  coin = coin.toLowerCase() + '';
-  // default to usd if no comparison is provided
-  if (!coin2) {
-    coin2 = 'usd';
-  }
-  coin2 = coin2.toLowerCase();
-
-  if (!noSend) console.log(pc.green('CoinGecko price requested by ' + pc.yellow(author.username) + ' for ' + pc.cyan(coin) + '/' + pc.cyan(coin2)));
-
-  // find out the ID for coin requested and also get IDs for any possible duplicate tickers
-  let foundCount = 0;
-  let coinID, coinID1, coinID2, coinID3 = '';
-  for (let i = 0, len = cgArrayDictParsed.length; i < len; i++) {
-    if (cgArrayDictParsed[i].symbol.toLowerCase() == coin) {
-      if (foundCount == 0)
-        coinID = cgArrayDictParsed[i].id;
-      if (foundCount == 1)
-        coinID1 = cgArrayDictParsed[i].id;
-      if (foundCount == 2)
-        coinID2 = cgArrayDictParsed[i].id;
-      if (foundCount == 3) {
-        coinID3 = cgArrayDictParsed[i].id;
-      }
-      foundCount++;
-    }
-  }
-  // process for if multiple coins are found with the same ticker
-  if (foundCount > 1) {
-    //special handling for conversion calls
-    if (noSend) {
-      if (foundCount == 2)
-        cgArrayDictParsed.forEach((value) => {
-          if (value.id == coinID || value.id == coinID1) {
-            data.push(value);
-          }
-        });
-      if (foundCount == 3)
-        cgArrayDictParsed.forEach((value) => {
-          if (value.id == coinID || value.id == coinID1 || value.id == coinID2) {
-            data.push(value);
-          }
-        });
-      if (foundCount == 4)
-        cgArrayDictParsed.forEach((value) => {
-          if (value.id == coinID || value.id == coinID1 || value.id == coinID2 || value.id == coinID3) {
-            data.push(value);
-          }
-        });
-      // sort by MC rank ascending order with nulls placed at the end
-      data = data.sort(function (a, b) {
-        return (b.market_cap_rank != null) - (a.market_cap_rank != null) || a.market_cap_rank - b.market_cap_rank;
-      });
-    }
-    // normal cg price call, so we need to check pairing currencies
-    else {
-      if (foundCount == 2)
-        data = await cgSimplePrice([coinID, coinID1], ['usd', coin2.toLowerCase()]);
-      if (foundCount == 3)
-        data = await cgSimplePrice([coinID, coinID1, coinID2], ['usd', coin2.toLowerCase()]);
-      if (foundCount == 4)
-        data = await cgSimplePrice([coinID, coinID1, coinID2, coinID3], ['usd', coin2.toLowerCase()]);
-    }
-
-
-    // build the reply message that shows all coins found with the given ticker, and label them by full name
-    let builtMessage = '';
-    let errorMessage = '';
-    let cursor = 0;
-    if (noSend) {
-      arr = data;
-    }
-    else {
-      // cgSimplePrice returns the API response directly, keyed by coin id.
-      arr = Object.entries(data);
-    }
-    let conversionArray1 = [];
-    let conversionArray2 = [];
-    let conversionArray3 = [];
-    arr.forEach(element => {
-      cursor++;
-      let s, c, name;
-      if (noSend) {
-        name = element.name;
-        s = parseFloat(element.current_price).toFixed(8);
-        c = parseFloat(element.price_change_percentage_24h).toFixed(2);
-      }
-      else {
-        name = element[0];
-        s = parseFloat(element[1][coin2]).toFixed(8);
-        c = Math.round(element[1][coin2.toLowerCase() + '_24h_change'] * 100) / 100;
-      }
-
-      s = trimDecimalPlaces(s);
-      if (!noSend) {
-        if (!isNaN(s)) { // looking for NaN, making sure price is valid
-          if (cursor == 1) {
-            builtMessage += '__CoinGecko Price for:__\n**' + name.toUpperCase() + '--' + coin2.toUpperCase() + '** is: `' + s +
-              ' ' + coin2.toUpperCase() + '` (`' + c + '%`).\n';
-          }
-          else {
-            builtMessage += '**' + name.toUpperCase() + '--' + coin2.toUpperCase() + '** is: `' + s +
-              ' ' + coin2.toUpperCase() + '` (`' + c + '%`).\n';
-          }
-          //console.log(chalk.green('CoinGecko API ticker response: ' + chalk.cyan(s)));
-        }
-        else {
-          errorMessage = 'Pricing not available in terms of **' + coin2.toUpperCase() + '**. Try another pairing!';
-        }
-      }
-      else {
-        conversionArray1.push(s);
-        conversionArray2.push(c);
-        conversionArray3.push(name);
-      }
-    });
-    if (!noSend)
-      channel.send(builtMessage + errorMessage);
-    else
-      return [conversionArray1, conversionArray2, conversionArray3];
-  }
-  // process for when only one coin is found for a ticker
-  else {
-    if (foundCount == 1) {
-      let s, c;
-      if (noSend) {
-        cgArrayDictParsed.forEach((value) => {
-          if (value.id == coinID) {
-            data.push(value);
-          }
-        });
-        s = parseFloat(data[0].current_price).toFixed(8);
-        c = parseFloat(data[0].price_change_percentage_24h).toFixed(2);
-      }
-      else {
-        data = await cgSimplePrice([coinID], ['usd', coin2.toLowerCase()]);
-        s = parseFloat(data[coinID][coin2]).toFixed(8);
-        c = Math.round(data[coinID][coin2.toLowerCase() + '_24h_change'] * 100) / 100;
-      }
-      s = trimDecimalPlaces(s);
-      if (isNaN(s) || !s) { // looking for NaN, making sure price is valid
-        notify('**' + coin.toUpperCase() + '** was found, but the pairing currency **' + coin2.toUpperCase() + '** was not found. Try another pairing!');
-        return null;
-      }
-      if (!noSend) {
-        channel.send('__CoinGecko__ Price for **' + coin.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' +
-          s + ' ' + coin2.toUpperCase() + '` (`' + c + '%`).');
-      }
-      else {
-        return [[s], [c], [null]];
-      }
-    }
-    else {
-      notify('Provided coin **' + coin.toUpperCase() + '** was not found!');
-      return null;
-    }
-  }
+async function getPriceCMC(coins, channel) {
+  if (!cmcArrayDict.BTC) return channel.fail('CoinMarketCap data is unavailable. Try /cg instead.');
+  return sendRows(channel, '**CoinMarketCap · USD · 24h** ' + (Date.now() - cmcUpdatedAt > maxQuoteAge ? '⚠ stale · ' : '') + relativeTime(cmcUpdatedAt), coins.map(symbol => {
+    const q = cmcArrayDict[symbol.toUpperCase()]?.quote?.USD;
+    return market.row(symbol.toUpperCase(), q?.price, q?.percent_change_24h);
+  }));
 }
 
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for CoinMarketCap prices
-
-function getPriceCMC(coins, channel, action = '-', ext = 'd') {
-
-  // don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning && !devMode) {
-    channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-    console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-    return;
-  }
-
-  if (!cmcArrayDict.BTC) return;
-
-  // check for no input
-  if (coins.length == 0) {
-    return;
-  }
-
-  let ordered = {};
-  let messageHeader;
-
-  if (action === 'p') {
-    messageHeader = '__CoinMarketCap__ Price for Top 10 Coins:\n';
-  }
-  else {
-    messageHeader = '__CoinMarketCap__ Price for:\n';
-  }
-  let message = '';
-  let ep, bp, up; //pricing values (usd, btc, eth)
-
-  try {
-    for (let i = 0; i < coins.length; i++) {
-      if (!cmcArrayDict[coins[i].toUpperCase()]) {
-        let g = didyoumean(coins[i].toUpperCase(), Object.keys(cmcArrayDict));
-        if (!g)
-          continue;
-        else
-          coins[i] = g;
-      }
-
-      // Special case for a specific badly formatted coin from the API
-      if (coins[i].toLowerCase() == 'lyxe') {
-        coins[i] = 'LYXe';
-      }
-
-      //log the json entry for selected coin
-      //console.log(cmcArrayDict[coins[i].toUpperCase()]);
-
-      // Get the price data from cache and format it accordingly
-      let plainPriceUSD = trimDecimalPlaces(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.USD.price).toFixed(6));
-      let plainPriceETH = trimDecimalPlaces(parseFloat(convertToETHPrice(cmcArrayDict[coins[i].toUpperCase()].quote.USD.price)).toFixed(8));
-      let plainPriceBTC = trimDecimalPlaces(parseFloat(convertToBTCPrice(cmcArrayDict[coins[i].toUpperCase()].quote.USD.price)).toFixed(8));
-      let upchg = Math.round(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.USD.percent_change_24h) * 100) / 100;
-      // unused due to api key limits
-      //let bpchg = Math.round(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.BTC.percent_change_24h) * 100) / 100;
-      //let epchg = Math.round(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.ETH.percent_change_24h) * 100) / 100;
-
-      // Assembling the text lines for response message
-      up = plainPriceUSD + ' '.repeat(8 - plainPriceUSD.length) + ' USD` (`' + upchg + '%`)';
-      bp = plainPriceBTC + ' '.repeat(10 - plainPriceBTC.length) + ' BTC` ';//(`' + bpchg + '%`)';
-      ep = plainPriceETH + ' '.repeat(10 - plainPriceETH.length) + ' ETH` ';//(`'// + epchg + '%`)';
-
-      coins[i] = (coins[i].length > 6) ? coins[i].substring(0, 6) : coins[i];
-      switch (action) {
-        case '-':
-          message += ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + '\n');
-          break;
-
-        case '+':
-          message += ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒` `' +
-            bp + '\n');
-          break;
-
-        case '*':
-          message += ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒ 💵` `' +
-            up + '\n`|        ⇒` `' +
-            bp + '\n');
-          break;
-
-        case 'e':
-          message += ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒` `' +
-            ep + '\n');
-          break;
-
-        case '%':
-          if (cmcArrayDict[coins[i].toUpperCase()])
-            ordered[cmcArrayDict[coins[i].toUpperCase()].quote.USD.percent_change_24h] =
-              ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + '\n');
-          break;
-
-        default:
-          message += ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + '\n');
-          break;
-      }
-    }
-
-    if (action === '%') {
-      let k = Object.keys(ordered).sort(function (a, b) { return parseFloat(b) - parseFloat(a); });
-      for (let k0 in k)
-        message += ordered[k[k0]];
-    }
-  }
-  catch (err) {
-    console.log(pc.redBright('Error in CMC price command processing. ') + pc.cyanBright('Here is the trace:'));
-    console.error(err);
-    return;
-  }
-
-  message += (Math.random() > 0.99) ? '\n' + quote + ' ' + botInviteAdd : '';
-  if (message !== '')
-    channel.send(messageHeader + message).catch((err) => {
-      console.log(pc.redBright('Error sending response message in CMC price command...') + pc.cyanBright('Here is the trace:'));
-      console.error(err);
-    });
+function relativeTime(time) {
+  return time ? `<t:${Math.floor(time / 1000)}:R>` : 'time unknown';
 }
 
+function quoteAge(coin) {
+  const time = market.observed(coin, cacheUpdatedAt);
+  return (devMode ? 'test data · ' : '') + (market.fresh(coin, cacheUpdatedAt, maxQuoteAge) ? '' : '⚠ stale or unavailable · ') + relativeTime(time);
+}
 
-//------------------------------------------
-//------------------------------------------
+function priceInputs(text) {
+  const value = String(text || '').trim();
+  if (!value) return [];
+  if (assets().matches(value).length) return [value];
+  return value.includes(',') ? value.split(',').map(x => x.trim()).filter(Boolean) : value.split(/\s+/);
+}
 
-// Function for CoinGecko prices 
-// (in similar format the list-style cmc command above)
+function assets() {
+  if (!assetIndex) assetIndex = market.indexAssets(cgArrayDictParsed, cgCoinList);
+  return assetIndex;
+}
+
+function refreshIndex() {
+  assetIndex = null;
+}
+
+function ambiguity(matches) {
+  return 'Several assets share that name. Pick a suggestion or use ' +
+    matches.slice(0, 5).map(c => `**${c.name}** (id:${c.id})`).join(', ') + '.';
+}
+
+function assetLabel(coin) {
+  return coin.symbol.toUpperCase() + ' · ' + coin.name + ' (id:' + coin.id + ')';
+}
 
 function formatOnchainUsdPrice(price) {
   if (!Number.isFinite(price)) return 'n/a';
@@ -834,7 +533,8 @@ function sanitizeCoinGeckoText(value) {
 
 async function getPriceCGByContract(contractAddress, interaction) {
   try {
-    const token = await lookupOnchainToken(contractAddress, { apiConfig: getApiConfig(keys) });
+    const token = await lookupOnchainToken(contractAddress, { apiConfig: getApiConfig(keys),
+      network: interaction.options.getString('network')?.toLowerCase().trim(), fetchImpl: trackedProvider('onchain') });
     const symbol = sanitizeCoinGeckoText(token.symbol).toUpperCase().substring(0, 16);
     const name = sanitizeCoinGeckoText(token.name).substring(0, 60);
     const change = Number.isFinite(token.priceChange24h) ? `${Math.round(token.priceChange24h * 100) / 100}%` : 'n/a';
@@ -848,7 +548,7 @@ async function getPriceCGByContract(contractAddress, interaction) {
     await interaction.editReply(message);
   }
   catch (err) {
-    console.log(pc.redBright('CoinGecko onchain lookup failed: ') + pc.cyan(err.message));
+    interaction.failure = err;
     const message = err instanceof CoinGeckoOnchainError
       ? err.message
       : 'Unable to look up that contract address right now. Please try again shortly.';
@@ -856,787 +556,74 @@ async function getPriceCGByContract(contractAddress, interaction) {
   }
 }
 
-async function getPriceCG(coins, channel, action = '-', ext = 'd', tbpaIgnoreMultiTickers = false, interaction) {
-
-  // don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning && !devMode) {
-    if (interaction) {
-      interaction.reply(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      return;
-    }
-    else {
-      channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-      return;
-    }
+async function getPriceCG(coins, channel, action = '-', interaction) {
+  const output = interaction ? makeResponder(interaction) : channel;
+  if (cacheUpdateRunning) return output.fail('Market data is still loading. Try again shortly.');
+  if (!coins.length || coins.length > 200) return output.fail('Provide between 1 and 200 assets.');
+  const entries = coins.map(input => {
+    const options = assets().matches(action === 'm' ? 'id:' + input : input);
+    return { input, options };
+  });
+  const ids = entries.map(e => e.options[0]?.id).filter(Boolean);
+  const quotes = await resolveCoinsByIds(ids);
+  if (!quotes.size && (!interaction || entries.length <= 3)) {
+    if (!interaction) return output.fail('No market data for these assets.');
+    return replyCoinsNotFound(interaction, channel, coins, 'cg');
   }
+  const rows = entries.map(({ input, options }) => {
+    const coin = quotes.get(options[0]?.id);
+    if (!coin) return cleanQuery(input) + ' · unavailable';
+    const label = options.length > 1 || action === 'm' ? assetLabel(coin) : coin.symbol.toUpperCase();
+    return market.row(label, coin.current_price, coin.price_change_percentage_24h_in_currency ?? coin.price_change_percentage_24h)
+      + ' · ' + quoteAge(coin) + (options.length > 1 ? ' (multiple matches, specify id to change)' : '');
+  });
+  return sendRows(output, '**CoinGecko · USD · 24h**', rows);
+}
 
-  // check for no input
-  if (coins.length == 0) {
-    return;
-  }
+async function getPriceCC(coins, channel) {
+  const symbols = coins.map(c => c.toUpperCase());
+  const prices = await ccPriceFull(symbols, ['USD']);
+  return sendRows(channel, '**CryptoCompare · USD · 24h**', symbols.map(symbol => {
+    const usd = prices[symbol]?.USD;
+    return market.row(symbol, usd?.PRICE, usd?.CHANGEPCT24HOUR);
+  }));
+}
 
-  console.log(pc.magentaBright('Incoming coins for call:'), pc.cyanBright(coins));
-
-  let ordered = {};
-  let messageHeader;
-  let selectedCoinObjects = [];
-  let message_part1 = '';
-
-  if (action === 'p') {
-    messageHeader = '__CoinGecko__ Price for Top 10 Coins:\n';
-  }
-  else if (action === 'm') {
-    messageHeader = '__CoinGecko__ Price for Top 5 Gainers and Losers:\n';
-  }
-  else {
-    messageHeader = '__CoinGecko__ Price for:\n';
-  }
-  let message = '';
-  const missingCoins = []; // inputs that matched no coin, answered with suggestions below
-  let ep, bp, up; //pricing values (ep=ethprice, bp=btcprice, up=usdprice)
-
-  for (let i = 0; i < coins.length; i++) {
-    coins[i] = coins[i].toUpperCase(); //make all input coins uppercase
-  }
-
-  // The market cache only holds the top 1,000 coins. Real coins past that (RTM, KMD...) used to
-  // come back "not found" with themselves as the suggestion. Price them live instead, all in one
-  // request, deferring first because that request can outlast Discord's 3 second reply window.
-  let uncachedCoins = new Map();
-  if (action !== 'm') {
-    const candidates = uncachedCoinCandidates(coins.filter(coin => coin !== 'HELP' && !cgArrayDict[coin] && !findCachedCoin(coin)));
-    if (candidates.size > 0) {
-      if (interaction && !interaction.deferred && !interaction.replied) await interaction.deferReply();
-      uncachedCoins = await priceUncachedCoins(candidates);
-    }
-  }
-
-  for (let i = 0; i < coins.length; i++) {
-    // for getting coin by ID (biggest movers action call)
-    if (action === 'm') {
-      // look through cache and get each matching coin, but skip those damn worthless peg coins!
-      cgArrayDictParsed.forEach((coinObject) => {
-        if (coinObject.id.toUpperCase() == coins[i]) {
-          if (coinObject.name.includes('Binance-Peg')) {
-            return; //skip adding this peg coin
-          }
-          else {
-            selectedCoinObjects.push(coinObject);
-            // replace the id in the coins array with the symbol (for readability)
-            coins[i] = coinObject.symbol.toUpperCase();
-          }
-        }
-      });
-    }
-    // otherwise process as normal call and look for symbols
-    else {
-      const liveCoin = !cgArrayDict[coins[i]] && uncachedCoins.get(coins[i]);
-      if (liveCoin) {
-        selectedCoinObjects.push(liveCoin);
-        coins[i] = liveCoin.symbol.toUpperCase(); // a name ("raptoreum") is shown as its ticker
-      }
-      else if (!cgArrayDict[coins[i]]) {
-        // A full name ("bitcoin") or a rank is not a ticker. Resolve those before guessing at a
-        // typo: they used to fall through to didyoumean and, finding nothing, vanish silently.
-        const byName = findCachedCoin(coins[i]);
-        const g = byName && cgArrayDict[byName.symbol.toUpperCase()]
-          ? byName.symbol.toUpperCase()
-          : didyoumean(coins[i], Object.keys(cgArrayDict));
-        if (!g) {
-          missingCoins.push(coins[i]);
-          continue;
-        }
-        coins[i] = g;
-      }
-      // look through cache and get each matching coin, but skip those damn worthless peg coins!
-      if (!liveCoin) cgArrayDictParsed.forEach((coinObject) => {
-        if (coinObject.symbol.toUpperCase() == coins[i]) {
-          if (coinObject.name.includes('Binance-Peg')) {
-            return; //skip adding this peg coin
-          }
-          else {
-            selectedCoinObjects.push(coinObject);
-          }
-        }
-      });
-    }
-
-
-    // iterate through all instances of an identical ticker if applicable
-    let coinIdentifier = '';
-    let tbpaIterator = 0;
-    selectedCoinObjects.forEach((coinObject) => {
-
-      //! This segment is commented since we are not showing the multi tickers for right now
-      // if (selectedCoinObjects.length > 1 && !tbpaIgnoreMultiTickers) {
-      //   // grab coin name to display next to price in order to differentiate between the other same ticker coins
-      //   coinIdentifier = ` (${coinObject.name})`;
-      // }
-
-
-      //!
-      //!!! NOTICE, IMPORTANT!
-      //! This disables the recently added feature of showing all instances of coins with the same tickers in standard price calls!
-      //? After deploying this update to the bot I realized it's very messy and just not a great way to handle the issue. I'm putting this 
-      //? feature on pause for now until the user preferences stuff is set up and this feature can be a customizable and configurable option.
-      const DISABLED_MULTI_TICKER_SUPPORT = true;
-
-      // don't iterate through all if tbpa display is active
-      if (tbpaIgnoreMultiTickers || DISABLED_MULTI_TICKER_SUPPORT) {
-        tbpaIterator++;
-      }
-
-      if (tbpaIterator > 1) {
-        return; //ignore tickers after first one if this is a tbpa call (will be updated later, but this is to prevent tbpa's from suddenly getting all messy)
-      }
-
-      // set price string lengths
-      let usdLength = 8, btcEthLength = 10;
-
-      // get the price data from cache and format it accordingly (grabs the coin with the highest MC)
-      if (!coinObject) {
-        console.log(pc.redBright(`ERR in CG price command: Selected coin object came up as undefined for: ${coins[i]}`));
-        return;
-      }
-      // check if the number with 6 decimal places still only shows zeros, switch to 10 places if needed for more resolution
-      let plainPriceUSD = (parseFloat(coinObject.current_price).toFixed(6) == 0) ?
-        trimDecimalPlaces(parseFloat(coinObject.current_price).toFixed(10)) :
-        trimDecimalPlaces(parseFloat(coinObject.current_price).toFixed(6));
-      let plainPriceETH = trimDecimalPlaces(parseFloat(convertToETHPrice(coinObject.current_price)).toFixed(8));
-      let plainPriceBTC = trimDecimalPlaces(parseFloat(convertToBTCPrice(coinObject.current_price)).toFixed(8));
-      let upchg = Math.round(parseFloat(coinObject.price_change_percentage_24h_in_currency) * 100) / 100;
-
-      // ignore percent in cases where it's a new coin and 24hr percent is not yet available
-      if (!upchg && upchg != 0) {
-        upchg = 'n/a ';
-      }
-      // unused due to api limits
-      //let bpchg = Math.round(parseFloat(cgArrayDict[coins[i]].quote.BTC.percent_change_24h) * 100) / 100;
-      //let epchg = Math.round(parseFloat(cgArrayDict[coins[i]].quote.ETH.percent_change_24h) * 100) / 100;
-
-      // assembling the text lines for response message
-      if (usdLength - plainPriceUSD.length < 0) {
-        // special case for bigger numbers (will skip formatting)
-        up = plainPriceUSD + ' USD` (`' + upchg + '%`)';
-      }
-      else {
-        up = plainPriceUSD + ' '.repeat(usdLength - plainPriceUSD.length) + ' USD` (`' + upchg + '%`)';
-      }
-      if (btcEthLength - plainPriceBTC.length < 0 || btcEthLength - plainPriceETH.length < 0) {
-        // special case for bigger numbers (will skip formatting)
-        bp = plainPriceBTC + ' BTC` ';
-        ep = plainPriceETH + ' ETH` ';
-      }
-      else {
-        bp = plainPriceBTC + ' '.repeat(btcEthLength - plainPriceBTC.length) + ' BTC` '; //(`' + bpchg + '%`)';
-        ep = plainPriceETH + ' '.repeat(btcEthLength - plainPriceETH.length) + ' ETH` '; //(`'// + epchg + '%`)';
-      }
-
-      // TODO: add eur price and chg as well. (will need to get additional pair data from api to do this)
-
-      coins[i] = (coins[i].length > 6) ? coins[i].substring(0, 6) : coins[i];
-      switch (action) {
-        case '-':
-          message += ('`• ' + coins[i] + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + coinIdentifier + '\n');
-          break;
-
-        case '+':
-          message += ('`• ' + coins[i] + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + bp + coinIdentifier + '\n');
-          break;
-
-        case '*':
-          message += ('`• ' + coins[i] + ' '.repeat(6 - coins[i].length) + ' ⇒ 💵` `' + up + '\n`|        ⇒` `' + bp + coinIdentifier + '\n');
-          break;
-
-        case 'e':
-          message += ('`• ' + coins[i] + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + ep + coinIdentifier + '\n');
-          break;
-
-        case '%':
-          if (coinObject)
-            ordered[coinObject.price_change_percentage_24h_in_currency] =
-              ('`• ' + coins[i] + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + coinIdentifier + '\n');
-          break;
-
-        default:
-          message += ('`• ' + coins[i] + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + coinIdentifier + '\n');
-          break;
-      }
-    });//end of looping through same-ticker coins
-
-    coinIdentifier = ''; // clear coin id
-    selectedCoinObjects = []; // clear array for next coin
-    // see if we need to overflow into a second message (for really long lists of coins)
-    let lineLimit = (action == '*') ? 75 : 40;
-    if (message_part1.length == 0 && 1950 - message.length <= lineLimit) {
-      message_part1 = message;
-      message = '';
-    }
-  }
-
-  if (action === '%') {
-    let k = Object.keys(ordered).sort(function (a, b) { return parseFloat(b) - parseFloat(a); });
-    for (let k0 in k) {
-      // see if we need to overflow into a second message (for really long lists of coins)
-      if (message_part1.length == 0 && 1950 - message.length <= 40) {
-        message_part1 = message;
-        message = '';
-      }
-      message += ordered[k[k0]];
-    }
-  }
-
-  const askingForHelp = coins.length == 1 && coins.includes('HELP');
-
-  // Nothing matched at all. This used to send nothing, which a slash command shows as "The
-  // application did not respond"; now it says what was not found and suggests what was meant.
-  if (missingCoins.length > 0 && message.length === 0 && message_part1.length === 0 && !askingForHelp) {
-    replyCoinsNotFound(interaction, channel, missingCoins, 'cg').catch(err => {
-      console.log(pc.red('Could not send the /cg not-found reply: ') + pc.cyan(err && err.message ? err.message : err));
+async function getStocks(symbol, channel) {
+  if (!keys.finnhub) return channel.fail('Stock quotes are not configured.');
+  if (!/^[A-Z0-9.-]{1,16}$/i.test(symbol)) return channel.fail('Enter a valid stock ticker.');
+  const data = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Stock quote timed out')), 10000);
+    finnhubClient.quote(symbol.toUpperCase(), (err, result) => {
+      clearTimeout(timeout);
+      if (err) reject(err);
+      else resolve(result);
     });
-    return;
-  }
-
-  // Some matched: price those, and name the rest with a quick typo suggestion. This reply cannot
-  // wait for Claude, so only the free typo matching runs here.
-  if (missingCoins.length > 0 && !askingForHelp) {
-    const notes = missingCoins.slice(0, 5).map(query => {
-      const suggestions = coinSuggest.suggestCoins(query, coinSuggestionPool(), { limit: 1 });
-      if (interaction) noteCoinMiss(interaction, 'cg', query, suggestions);
-      const stock = stockHints.peek(query);
-      const coinTicker = suggestions.some(coin => String(coin.symbol).toUpperCase() === String(query).toUpperCase());
-      if (stock && !(stock.byTicker && coinTicker)) return '`' + cleanQuery(query) + '`' + ` (the stock? use \`/stocks ${stock.symbol}\`)`;
-      if (stock === undefined) stockHints.lookup(query); // warms the cache for next time; never throws
-      return '`' + cleanQuery(query) + '`' + (suggestions.length ? ` (did you mean ${suggestions[0].symbol.toUpperCase()}?)` : '');
-    });
-    message += '\nNot found: ' + notes.join(', ');
-  }
-
-  // Random invite notification message
-  message += (Math.random() > 0.99) ? '\n' + quote + ' ' + botInviteAdd : '';
-
-  // Check for confused people looking for help, and prompt them for the real help command
-  if (askingForHelp) {
-    message += '\nLooking for the help with using the bot? Use `/help`.';
-  }
-
-  // Check for message being too long even after the 2-message split
-  if (message.length > 2000) {
-    if (interaction) {
-      replyOrEdit(interaction, 'Error: Your tbpa is too long to send! Please remove some coins and try again. Use `/tbpa-remove` to remove coins.');
-      return;
-    }
-    else {
-      channel.send('Error: Your tbpa is too long to send! Please remove some coins and try again. Use `/tbpa-remove` to do this.');
-      console.log(pc.magenta('Oversize tbpa notification sent to user above. Size overflow message: ') + pc.cyan(message.length));
-      return;
-    }
-  }
-
-  if (message.length > 0) {
-    if (interaction) {
-      replyOrEdit(interaction, messageHeader + message);
-    }
-    else {
-      // Returned so the scheduled-post runner, which awaits this, sees a failed send instead of an
-      // unhandled rejection. The second part waits for the first so the two always arrive in order.
-      if (message_part1.length > 0) {
-        return channel.send(messageHeader + message_part1).then(() => channel.send(message));
-      }
-      return channel.send(messageHeader + message);
-    }
-  }
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Crypto Compare prices
-
-function getPriceCC(coins, channel, ext = 'd') {
-
-  let query = coins.concat(['BTC']);
-
-  // Get the spot price of the pair and send it to general
-  ccPriceFull(query.map(function (c) { return c.toUpperCase(); }), ['USD', 'BTC'])
-    .then(prices => {
-      let message = '__CryptoCompare__ Price for:\n';
-      // CMC nests its 24h change under quote.USD (see getPriceCMC). Reading it off the top level
-      // produced NaN in every CMC-fallback line, and threw outright when the cache was empty.
-      let bpchg = parseFloat(cmcArrayDict.BTC?.quote?.USD?.percent_change_24h) || 0;
-
-      for (let i = 0; i < coins.length; i++) {
-        let bp, up;
-
-        // Attempt to use CC first, then pull from CMC if there's a failure
-        try {
-          bp = trimDecimalPlaces(prices[coins[i].toUpperCase()].BTC.PRICE.toFixed(8)) + ' BTC` (`' +
-            Math.round(prices[coins[i].toUpperCase()].BTC.CHANGEPCT24HOUR * 100) / 100 + '%`)';
-          up = trimDecimalPlaces(parseFloat(prices[coins[i].toUpperCase()].USD.PRICE).toFixed(6)) + ' USD` (`' +
-            Math.round((prices[coins[i].toUpperCase()].BTC.CHANGEPCT24HOUR + prices.BTC.USD.CHANGEPCT24HOUR) * 100) / 100 + '%`)';
-        } catch {
-          if (cmcArrayDict[coins[i].toUpperCase()]) {
-            bp = trimDecimalPlaces(convertToBTCPrice(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.USD.price))) + ' BTC` (`' +
-              Math.round(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.USD.percent_change_24h - bpchg) * 100) / 100 + '%`)';
-            up = trimDecimalPlaces(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.USD.price).toFixed(6)) + ' USD` (`' +
-              Math.round(parseFloat(cmcArrayDict[coins[i].toUpperCase()].quote.USD.percent_change_24h) * 100) / 100 + '%`)';
-          } else {
-            bp = 'unavailable`';
-            up = 'unavailable`';
-          }
-        }
-        coins[i] = (coins[i].length > 6) ? coins[i].substring(0, 6) : coins[i];
-        message += ('`• ' + coins[i].toUpperCase() + ' '.repeat(6 - coins[i].length) + ' ⇒` `' + (ext === 's' ? bp : up) + '\n');
-      }
-      channel.send(message);
-    })
-    .catch(err => {
-      // A bare console.log here left the deferred /cc interaction hanging until Discord gave up.
-      console.log(pc.red('CryptoCompare price lookup failed: ' + pc.cyan(err)));
-      channel.send('Sorry, CryptoCompare price data is unavailable right now. Please try again shortly.');
-    });
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Bitfinex prices
-
-async function getPriceBitfinex(author, coin1, coin2, channel, coin2Failover) {
-
-  let tickerJSON = '';
-  if (!coin2) {
-    coin2 = 'BTC';
-  }
-  if (!coin2Failover) {
-    if (coin2.toLowerCase() === 'usd' || coin1.toLowerCase() === 'btc' && (coin2.toLowerCase() !== 'gbp' && !coin2Failover &&
-      coin2.toLowerCase() !== 'eur' && coin2.toLowerCase() !== 'dai' && coin2.toLowerCase() !== 'jpy' && coin2.toLowerCase() !== 'eos')) {
-      coin2 = 'USDT';
-    }
-  }
-
-  tickerJSON = await clientBitfinex.fetchTicker(coin1.toUpperCase() + '/' + coin2.toUpperCase()).catch(function () {
-    //if re-attempted call failed, exit due to error
-    if (coin2Failover) {
-      console.log(pc.red(pc.bold('Bitfinex error: Ticker ' + pc.cyan(coin1.toUpperCase() + '/' + coin2.toUpperCase()) + ' not found!')));
-      channel.send('API Error:  Bitfinex does not have market symbol __' + coin1.toUpperCase() + '/' + coin2.toUpperCase() + '__');
-      return;
-    }
-    //attempt re-calling with usd coin2 correction if failure occurs
-    getPriceBitfinex(author, coin1, 'USD', channel, true);
-    //Exit rest of loop for re-run
-    return;
   });
+  if (!market.validPrice(data?.c)) return channel.fail('No quote available for ' + symbol + '.');
+  const pct = Number.isFinite(data.dp) ? data.dp : data.o > 0 ? (data.c / data.o - 1) * 100 : null;
+  return channel.send(market.row(symbol.toUpperCase(), data.c, pct));
+}
 
-  //continue only if response was received
-  if (tickerJSON) {
-    let s = parseFloat(tickerJSON.last).toFixed(6);
-    if (coin2.toUpperCase() === 'BTC') {
-      s = parseFloat(tickerJSON.last).toFixed(8);
-    }
-    s = trimDecimalPlaces(s);
-    let c = tickerJSON.percentage;
-    c = Math.round(c * 100) / 100;
-
-    if (coin2.toUpperCase() === 'USDT') {
-      coin2 = 'USD';
-    }
-
-    let ans = '__Bitfinex__ Price for **' + coin1.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' + s + ' ' + coin2.toUpperCase() + '` ' + '(' + '`' + c + '%' + '`' + ')' + '.';
-    channel.send(ans);
+async function getCoinDescription(input, channel) {
+  const coin = await resolveCoin(input);
+  if (!coin) return channel.send(await coinNotFoundMessage(input, { interaction: channel.interaction, command: 'info' }));
+  const meta = metadata.data.find(entry => entry.slug === coin.id);
+  const text = meta?.description || 'Description unavailable. See https://www.coingecko.com/en/coins/' + encodeURIComponent(coin.id);
+  for (const page of chunkString(text, 3900)) {
+    const embed = new EmbedBuilder().setTitle(assetLabel(coin).slice(0, 256))
+      .setDescription(page).setColor('#1b51be').setFooter({ text: 'CoinGecko' });
+    if (coin.image) embed.setThumbnail(coin.image);
+    await channel.send({ embeds: [embed] });
   }
 }
 
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Kraken prices
-
-async function getPriceKraken(coin1, coin2, channel) {
-
-  let fail = false;
-  let tickerJSON = '';
-  if (typeof coin2 === 'undefined') {
-    coin2 = 'BTC';
-  }
-  if (coin2.toLowerCase() === 'usd' || coin1.toLowerCase() === 'btc' && (coin2.toLowerCase() !== 'cad' && coin2.toLowerCase() !== 'eur')) {
-    coin2 = 'USD';
-  }
-
-  tickerJSON = await clientKraken.fetchTicker(coin1.toUpperCase() + '/' + coin2.toUpperCase()).catch(function () {
-    console.log(pc.red(pc.bold('Kraken error: Ticker ' + pc.cyan(coin1.toUpperCase() + '/' + coin2.toUpperCase()) + ' not found!')));
-    channel.send('API Error:  Kraken does not have market symbol __' + coin1.toUpperCase() + '/' + coin2.toUpperCase() + '__');
-    fail = true;
-  });
-  if (fail) {
-    //exit the function if ticker didn't exist, or api failed to respond
-    return;
-  }
-  let s = parseFloat(tickerJSON.last).toFixed(8);
-  s = trimDecimalPlaces(s);
-  // Calculate % change from daily opening
-  let c = tickerJSON.info.o - s;
-  c = (c / tickerJSON.info.o) * 100;
-  c = Math.round(c * 100) / 100;
-  c = c * -1;
-
-  let ans = '__Kraken__ Price for **' + coin1.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' + s + ' ' + coin2.toUpperCase() + '` ' + '(' + '`' + c + '%' + '`' + ')' + '.';
-  channel.send(ans);
+async function getFearGreedIndex(channel) {
+  const result = await fetchFearGreed();
+  if (!Number.isFinite(result?.value)) throw new Error('Fear and Greed unavailable');
+  return channel.send({ embeds: [new EmbedBuilder().setTitle('Fear & Greed Index')
+    .setDescription(`**${result.value}/100** · ${result.classification}`).setColor('#9d8dff').setFooter({ text: 'Alternative.me' })] });
 }
-
-//------------------------------------------
-//------------------------------------------
-
-
-// Function for Bitmex prices
-
-async function getPriceMex(coin1, coin2, channel) {
-
-  let s = '';
-  let c = '';
-  let pair = '';
-  let tickerJSON = '';
-  let today = new Date();
-  let dd = String(today.getDate()).padStart(2, '0');
-  let mm = String(today.getMonth() + 1).padStart(2, '0'); //January is 0!
-  let yy = today.getFullYear() - 2000;
-  let m = '';
-  let done = false;
-  let fail = false;
-
-  // Figure out current contract code
-  if ((mm <= 12 && (mm >= 1 && mm <= 3)) && !done) { if ((mm === 3 && dd >= 28)) { m = 'M'; done = true; } else { m = 'H'; done = true; } }
-  if (mm >= 3 && mm <= 6 && !done) { if ((mm === 6 && dd >= 28)) { m = 'U'; done = true; } else { m = 'M'; done = true; } }
-  if (mm >= 6 && mm <= 9 && !done) { if ((mm === 9 && dd >= 28)) { m = 'Z'; done = true; } else { m = 'U'; done = true; } }
-  if (mm >= 9 && mm <= 12 && !done) { if ((mm === 12 && dd >= 28)) { m = 'H'; } else { m = 'Z'; } }
-  let contractCode = m + yy;
-
-  // This implementation changes as the BitMEX contract period code changes every 3 months
-  if (coin1) {
-    switch (coin1.toUpperCase()) {
-      case 'BTC':
-        pair = 'XBTUSD';
-        coin2 = 'usd';
-        break;
-      case 'ETH':
-        if (!coin2 || coin2 !== 'btc') {
-          pair = 'ETHUSD';
-          coin2 = 'usd';
-          break;
-        }
-        else {
-          pair = 'ETH' + contractCode;
-        }
-        break;
-      default:
-        //always default the pair to btc value unless it was specified as usd
-        pair = coin1.toUpperCase() + contractCode;
-        if (!coin2 || coin2.toUpperCase() !== 'USD') {
-          coin2 = 'btc';
-        }
-    }
-
-    tickerJSON = await bitmex.fetchTicker(pair).catch(function () {
-      console.log(pc.red(pc.bold('BitMEX error: Ticker ' + pc.cyan(coin1.toUpperCase() + '/' + coin2.toUpperCase()) + ' not found!')));
-      channel.send('API Error:  BitMEX does not have market symbol __' + coin1.toUpperCase() + '/' + coin2.toUpperCase() + '__');
-      fail = true;
-    });
-    if (fail) {
-      //exit the function if ticker didn't exist, or api failed to respond
-      return;
-    }
-  }
-
-  //usd conversion just for reference in case someone calls a mex price in usd, cus why not
-  if (coin1.toUpperCase() !== 'BTC' && coin1.toUpperCase() !== 'ETH' && coin2 && coin2.toUpperCase() === 'USD') {
-    s = tickerJSON.last * parseFloat(cmcArrayDict.BTC.quote.USD.price).toFixed(6);
-  }
-  else {
-    s = tickerJSON.last;
-  }
-  s = trimDecimalPlaces(s);
-  c = tickerJSON.percentage;
-  c = Math.round(c * 100) / 100;
-
-  let ans = '__BitMEX__ Price for **' + coin1.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' + s + ' ' + coin2.toUpperCase() + '` ' + '(' + '`' + c + '%' + '`' + ')' + '.';
-  channel.send(ans);
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Poloniex prices
-
-async function getPricePolo(coin1, coin2, channel) {
-
-  let fail = false;
-  let tickerJSON = '';
-  if (typeof coin2 === 'undefined') {
-    coin2 = 'BTC';
-  }
-  if (coin2.toLowerCase() === 'usd' || coin1.toLowerCase() === 'btc' && (coin2.toLowerCase() !== 'eth' &&
-    coin2.toLowerCase() !== 'usdc' && coin2.toLowerCase() !== 'trx' && coin2.toLowerCase() !== 'xrp')) {
-    coin2 = 'USDT';
-  }
-
-  tickerJSON = await clientPoloniex.fetchTicker(coin1.toUpperCase() + '/' + coin2.toUpperCase()).catch(function () {
-    console.log(pc.red(pc.bold('Poloniex error: Ticker ' + pc.cyan(coin1.toUpperCase() + '/' + coin2.toUpperCase()) + ' not found!')));
-    channel.send('API Error:  Poloniex does not have market symbol __' + coin1.toUpperCase() + '/' + coin2.toUpperCase() + '__');
-    fail = true;
-  });
-  if (fail) {
-    //exit the function if ticker didn't exist, or api failed to respond
-    return;
-  }
-  let s = parseFloat(tickerJSON.last).toFixed(8);
-  s = trimDecimalPlaces(s);
-  let c = tickerJSON.info.percentChange * 100;
-  c = Math.round(c * 100) / 100;
-
-  let ans = '__Poloniex__ Price for **' + coin1.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' + s + ' ' + coin2.toUpperCase() + '` ' + '(' + '`' + c + '%' + '`' + ')' + '.';
-  channel.send(ans);
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Binance prices
-
-async function getPriceBinance(coin1, coin2, channel) {
-
-  let fail = false;
-  let tickerJSON = '';
-  if (typeof coin2 === 'undefined') {
-    coin2 = 'BTC';
-  }
-  if (coin2.toLowerCase() === 'usd' || coin1.toLowerCase() === 'btc' && (coin2.toLowerCase() !== 'bnb' &&
-    coin2.toLowerCase() !== 'eth' && coin2.toLowerCase() !== 'trx' && coin2.toLowerCase() !== 'xrp')) {
-    coin2 = 'USDT';
-  }
-
-  tickerJSON = await clientBinance.fetchTicker(coin1.toUpperCase() + '/' + coin2.toUpperCase()).catch(function () {
-    console.log(pc.red(pc.bold('Binance error: Ticker ' + pc.cyan(coin1.toUpperCase() + '/' + coin2.toUpperCase()) + ' not found!')));
-    channel.send('API Error:  Binance does not have market symbol __' + coin1.toUpperCase() + '/' + coin2.toUpperCase() + '__');
-    fail = true;
-  });
-  if (fail) {
-    //exit the function if ticker didn't exist, or api failed to respond
-    return;
-  }
-  let s = parseFloat(tickerJSON.last).toFixed(8);
-  s = trimDecimalPlaces(s);
-  let c = tickerJSON.info.priceChangePercent;
-  c = Math.round(c * 100) / 100;
-
-  let ans = '__Binance__ Price for **' + coin1.toUpperCase() + '-' + coin2.toUpperCase() + '** is: `' + s + ' ' + coin2.toUpperCase() + '` ' + '(' + '`' + c + '%' + '`' + ')' + '.';
-  channel.send(ans);
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for Bittrex prices
-
-// NOTE: Bittrex exchange shut down and was removed from ccxt v4, so this command has been retired.
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for grabbing prices of stocks using Finnhub
-
-async function getStocks(coin1, channel) {
-
-  finnhubClient.quote(coin1.toUpperCase(), (error, data) => {
-    if (error || (data.o == 0 && data.c == 0)) {
-      channel.send(`Error: Ticker **${coin1.toUpperCase()}** not found or API failed to respond.`);
-      console.log(`${pc.red('Finnhub API call error for ticker:')} ${pc.cyan(coin1.toUpperCase())}`);
-    } else {
-      channel.send(`Market price for **$${coin1.toUpperCase()}** is: \`${trimDecimalPlaces(data.c)}\` (\`${(((data.c / data.o) * 100) - 100).toFixed(2)}%\`).`);
-    }
-  });
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function to grab coin purpose and description data from cached CoinGecko metadata
-
-async function getCoinDescription(coin1, channel, author, interaction) {
-
-  // don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning) {
-    const notReadyMessage = `I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`;
-    if (interaction) { interaction.reply(notReadyMessage); } else { channel.send(notReadyMessage); }
-    console.log(pc.magentaBright('Attempted use of coin description command prior to initialization. Notification sent to user.'));
-    return;
-  }
-
-  const ticker = cgArrayDictParsed;
-  const j = ticker.length;
-  let foundCoins = [];
-  let logos = [];
-  let descriptions = [];
-  let logoColors = [];
-
-  // check if coin exists on CG by checking for name, ticker, mc rank, and even cg id
-  for (let i = 0; i < j; i++) {
-    if (ticker[i].symbol.toUpperCase() === coin1 || (ticker[i].name).toUpperCase() === coin1 ||
-      ticker[i].market_cap_rank == coin1 || ticker[i].id.toUpperCase() == coin1) {
-      foundCoins.push(ticker[i]); // grab all matches
-    }
-  }
-
-  if (foundCoins.length > 0) {
-    //console.log(chalk.green('Coin description requested by ' + chalk.yellow(author.username) + ' for ' + chalk.cyan(coin1)));
-
-    // grabbing for each coin found with matching input
-    for (let index = 0, len = foundCoins.length; index < len; index++) {
-      // one logo, colour and description per coin, so the arrays stay aligned with foundCoins
-      const meta = metadata.data.find(m => m.slug === foundCoins[index].id);
-      let logo = 'https://i.imgur.com/EnWbbrN.png'; // CoinGecko logo when the coin has none (yet)
-      let logoColor = '#1b51be';
-      if (meta && meta.logo) {
-        logo = meta.logo;
-        try {
-          logoColor = (await colorAverager.getAverageColor(meta.logo)).hex || logoColor;
-        } catch (err) {
-          console.log(pc.yellow('Could not average logo colour for ' + foundCoins[index].id + ': ' + err));
-        }
-      }
-      logos.push(logo);
-      logoColors.push(logoColor);
-      if (!meta) {
-        // found in the tickers cache, but not the metadata cache yet (brand new coins)
-        descriptions.push('*Data for this coin has not been cached yet. Check again later!*');
-      } else if (meta.description) {
-        descriptions.push(meta.description);
-      } else {
-        descriptions.push('*No description available for this coin from CoinGecko yet. Check again later!*');
-      }
-
-      // check against discord's embed field size limit and cleanly split if necessary
-      if (descriptions[index].length <= 2048) {
-        const embed = new EmbedBuilder()
-          .setTitle('About ' + capitalizeFirstLetter(foundCoins[index].name) + ' (' + foundCoins[index].symbol.toUpperCase() + '):')
-          .setDescription(descriptions[index])
-          .setColor(logoColors[index])
-          .setThumbnail(logos[index])
-          .setFooter({ text: 'Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' });
-
-        if (interaction) {
-          interaction.reply({ embeds: [embed] });
-        }
-        else {
-          channel.send({ embeds: [embed] }).catch(function (reject) {
-            channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-            console.log(pc.red('Error sending coin info response: ' + pc.cyan(reject)));
-          });
-        }
-      }
-      else {
-        let pages = chunkString(descriptions[index], 2048);
-        let blockCursor = 1;
-        pages.forEach(function (element) {
-          const embed = new EmbedBuilder()
-            .setTitle('About ' + capitalizeFirstLetter(foundCoins[index].name) + ' (' + foundCoins[index].symbol.toUpperCase() + ')  (PAGE ' + blockCursor + '):')
-            .setDescription(element)
-            .setColor(logoColors[index])
-            .setThumbnail(logos[index])
-            .setFooter({ text: 'Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' });
-
-          if (interaction) {
-            interaction.reply({ embeds: [embed] });
-          }
-          else {
-            channel.send({ embeds: [embed] }).catch(function (reject) {
-              channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-              console.log(pc.red('Error sending coin info response: ' + pc.cyan(reject)));
-            });
-          }
-          blockCursor++;
-        });
-      }
-    }
-  }
-  else {
-    const notFound = await coinNotFoundMessage(coin1, { interaction: interaction || (channel && channel.interaction) || null, command: 'info' });
-    if (interaction) await interaction.reply(notFound);
-    else await channel.send(notFound);
-  }
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function that retrieves current fear/greed index value
-
-async function getFearGreedIndex(channel, author, interaction) {
-
-  //console.log(chalk.green('Fear/greed index requested by ' + chalk.yellow(author.username)));
-
-  const res = await fetch('https://api.alternative.me/fng/?limit=1&format=json');
-  if (res.ok) {
-    let color = '#ea0215';
-    const data = await res.json();
-    let tier = data.data[0].value_classification;
-    //calculate embed color based on value
-    if (data.data[0].value >= 40 && data.data[0].value <= 60) { color = '#f2f207'; }
-    else if (data.data[0].value > 60) { color = '#0eed11'; }
-    else if (data.data[0].value < 25) { tier = 'Despair'; }
-    //calculate next update countdown
-    const d = data.data[0].time_until_update;
-    const h = Math.floor(d / 3600);
-    const m = Math.floor(d % 3600 / 60);
-    //create embed and insert data 
-    const embed = new EmbedBuilder()
-      .setAuthor({ name: 'Fear/Greed Index', iconURL: 'https://en.bitcoin.it/w/images/en/2/29/BC_Logo_.png' })
-      .addFields(
-        { name: 'Current Value:', value: data.data[0].value + ' (' + tier + ')', inline: true }
-      )
-      .setColor(color)
-      .setFooter({ text: `Next update: ${h} hrs, ${m} mins` });
-    if (interaction) {
-      interaction.reply({ embeds: [embed] });
-    }
-    else {
-      channel.send({ embeds: [embed] }).catch(function (reject) {
-        channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-        console.log(pc.red('Error sending fear/greed index! : ' + pc.cyan(reject)));
-      });
-    }
-  }
-  else {
-    console.log(pc.red('Issue fetching fear/greed index: ' + res.status));
-    if (interaction) {
-      interaction.reply('Sorry, there is an issue processing the fear/greed command at this time. Try again later!');
-    }
-    else {
-      channel.send('Sorry, there is an issue processing the fear/greed command at this time. Try again later!');
-    }
-  }
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Perpetual swap funding rates, read across several exchanges.
-//
-// This used to open a BitMEX realtime websocket per invocation, count to the 4th message, and never
-// close the socket. That leaked a live connection on every call, and because no 'error' listener was
-// attached, an unhandled 'error' event would take down the whole process. ccxt's unified
-// fetchFundingRate is one REST call per exchange with nothing to clean up, and it lets us cover the
-// venues that actually carry the open interest instead of BitMEX alone.
 
 const FUNDING_EXCHANGES = [
   { name: 'Binance', client: () => clientBinanceFutures, symbols: base => [`${base}/USDT:USDT`] },
@@ -1650,7 +637,7 @@ async function fetchFundingRateFrom(exchange, base) {
   for (const symbol of exchange.symbols(base)) {
     try {
       const rate = await exchange.client().fetchFundingRate(symbol);
-      if (rate && rate.fundingRate != null) {
+      if (Number.isFinite(rate?.fundingRate)) {
         return { exchange: exchange.name, symbol: symbol, ...rate };
       }
     }
@@ -1664,7 +651,8 @@ async function fetchFundingRateFrom(exchange, base) {
 
 async function getFundingRates(coin, channel, interaction) {
 
-  const base = (coin || 'BTC').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const base = (coin || 'BTC').trim().toUpperCase();
+  if (!/^[A-Z0-9]{1,24}$/.test(base)) return (interaction ? makeResponder(interaction) : channel).fail('Enter a valid base ticker.');
   const responder = interaction ? null : channel;
 
   const results = (await Promise.all(
@@ -1673,8 +661,8 @@ async function getFundingRates(coin, channel, interaction) {
 
   if (results.length === 0) {
     const notFound = `No perpetual funding data found for **${base}** on any of the supported exchanges (Binance, Bybit, OKX, BitMEX).`;
-    if (interaction) await interaction.editReply(notFound);
-    else if (responder) responder.send(notFound);
+    if (interaction) await makeResponder(interaction).fail(notFound);
+    else if (responder) await responder.send(notFound);
     return;
   }
 
@@ -1682,35 +670,28 @@ async function getFundingRates(coin, channel, interaction) {
     const ratePercent = (result.fundingRate * 100);
     const arrow = ratePercent >= 0 ? '🟢' : '🔴';
 
-    // Funding intervals are not universally 8 hours: plenty of alt perps settle every 4h or 1h, so
-    // assuming 3 payments a day overstates or understates the annualized figure badly. ccxt reports
-    // the interval as a string like "8h" when the venue provides it; fall back to 8h only if absent.
-    const intervalHours = (() => {
-      const match = /^(\d+)h$/.exec(result.interval || '');
-      if (match) return Number(match[1]);
-      return 8;
-    })();
-    const paymentsPerYear = (24 / intervalHours) * 365;
-    const annualized = (ratePercent * paymentsPerYear).toFixed(1);
+    // Only annualize when the exchange supplies the funding period.
+    const hours = Number(/^(\d+)h$/.exec(result.interval || '')?.[1]);
+    const period = hours ? ` every ${hours}h\n(${(ratePercent * 24 / hours * 365).toFixed(1)}%/yr)` : ' · interval unknown';
 
-    const nextFunding = result.fundingTimestamp || result.nextFundingTimestamp;
+    const nextFunding = [result.fundingTimestamp, result.nextFundingTimestamp].find(ts => ts > Date.now());
     const nextLine = nextFunding
       ? `\nNext: <t:${Math.floor(nextFunding / 1000)}:R>`
       : '';
     return {
       name: `${arrow} ${result.exchange}`,
-      value: '`' + ratePercent.toFixed(4) + `%\` every ${intervalHours}h\n(${annualized}%/yr)` + nextLine,
+      value: '`' + ratePercent.toFixed(4) + '%`' + period + nextLine,
       inline: true
     };
   });
 
-  const averageRate = results.reduce((sum, r) => sum + r.fundingRate, 0) / results.length;
+  const hourly = results.map(r => r.fundingRate / Number(/^(\d+)h$/.exec(r.interval || '')?.[1])).filter(Number.isFinite);
+  const averageRate = hourly.reduce((sum, n) => sum + n, 0) / hourly.length;
 
   const embed = new EmbedBuilder()
     .setAuthor({ name: `${base} Perpetual Swap Funding Rates` })
-    .setDescription(averageRate >= 0
-      ? 'Positive funding: longs are paying shorts.'
-      : 'Negative funding: shorts are paying longs.')
+    .setDescription(!hourly.length ? 'No comparable funding intervals available.' : !averageRate ? 'No net direction across known intervals.' : averageRate > 0
+      ? 'Hourly average is positive. Longs pay shorts.' : 'Hourly average is negative. Shorts pay longs.')
     .addFields(fields)
     .setColor(averageRate >= 0 ? '#2ee08a' : '#ff5a76')
     .setFooter({ text: 'Funding rates via ccxt' })
@@ -1720,7 +701,7 @@ async function getFundingRates(coin, channel, interaction) {
     await interaction.editReply({ embeds: [embed] });
   }
   else if (responder) {
-    responder.send({ embeds: [embed] });
+    await responder.send({ embeds: [embed] });
   }
 }
 
@@ -1732,19 +713,8 @@ async function getFundingRates(coin, channel, interaction) {
 
 async function getBinanceLongsShorts(channel, author, interaction) {
 
-  //console.log(chalk.green('Binance longs/shorts requested by ' + chalk.yellow(author.username)));
-
-  // Check if Coinalyze API key exists
   if (!keys.coinalyze) {
-    const errorMsg = 'Coinalyze API key is missing. Please add it to your keys.api file.';
-    console.log(pc.redBright(errorMsg));
-    if (interaction) {
-      interaction.editReply('Sorry, the longs/shorts command is not configured. Contact the bot administrator.');
-    }
-    else {
-      channel.send('Sorry, the longs/shorts command is not configured. Contact the bot administrator.');
-    }
-    return;
+    return (interaction ? makeResponder(interaction) : channel).fail('Long/short data is not configured.');
   }
 
   try {
@@ -1787,628 +757,73 @@ async function getBinanceLongsShorts(channel, author, interaction) {
       .setThumbnail('https://cryptologos.cc/logos/binance-coin-bnb-logo.png?v=014')
       .setColor('#1b51be')
       .setFooter({ text: 'Coinalyze Real-Time', iconURL: 'https://coinalyze.net/og-image.png' });
-
-    if (interaction) {
-      interaction.editReply({ embeds: [embed] });
-    }
-    else {
-      channel.send({ embeds: [embed] }).catch(function (reject) {
-        channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-        console.log(pc.red('Error sending longs/shorts! : ' + pc.cyan(reject)));
-      });
-    }
-  }
-  catch (err) {
-    // Handle any errors
-    console.log(pc.redBright('Longs/shorts command failed! Error details: \n' + pc.yellow(err.stack)));
-    if (interaction) {
-      interaction.editReply('Sorry, there was an issue processing the longs/shorts command at this time. Try again later!');
-    }
-    else {
-      channel.send('The longs/shorts command is having issues at the moment. This has been logged and will be looked into shortly.');
-    }
+    return interaction.editReply({ embeds: [embed] });
+  } catch (err) {
+    interaction.failure = err;
+    return interaction.editReply('Long/short data is temporarily unavailable.');
   }
 }
 
-
-//------------------------------------------
-//------------------------------------------
-
-// Function that converts value of one coin into value in terms of another coin using CG prices
-
-function priceConversionTool(coin1, coin2, amount, channel, author, interaction) {
-
-  // Remove potential commas in amount
-  if (amount) amount = amount.replace(/,/g, '');
-
-  // Validate user input
-  if (!coin1 || !coin2 || !amount || isNaN(amount)) {
-    if (amount && isNaN(amount)) {
-      if (interaction) {
-        interaction.editReply('Invalid amount! Please enter a valid amount!');
-      }
-      else {
-        channel.send('Invalid amount entered.');
-      }
-    }
-    if (!interaction) {
-      // show help message and then exit if wrong input is provided
-      channel.send('**Here\'s how to use the currency conversion command:**\n ' +
-        ':small_blue_diamond: Format: `/convert <quantity> <FROM coin> <TO coin>`\n ' +
-        ':small_blue_diamond: Examples: `/convert 20 eth usd`  `/convert 10 usd cad`\n ' +
-        ':small_blue_diamond: Supported cryptos: `All CoinGecko-listed coins`\n ' +
-        ':small_blue_diamond: Supported fiat currencies: `' + Object.keys(forexRates).join(', ') + '`');
-    }
-    return;
-  }
-
-  // Don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning) {
-    if (interaction) {
-      interaction.editReply(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      return;
-    }
-    else {
-      channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-      return;
-    }
-  }
-
-  // Setup
-  coin1 = coin1.toUpperCase() + '';
-  coin2 = coin2.toUpperCase() + '';
-  let isForexPairingCoin1 = false;
-  let isForexPairingCoin2 = false;
-
-  //console.log(chalk.green('Currency conversion tool requested by ' + chalk.yellow(author.username) + ' for ' + chalk.cyan(coin1) + ' --> ' + chalk.cyan(coin2)));
-
-  try {
-    if (Object.keys(forexRates).includes(coin1)) {
-      isForexPairingCoin1 = true;
-    }
-    if (Object.keys(forexRates).includes(coin2)) {
-      isForexPairingCoin2 = true;
-    }
-
-    // Look up IDs for coins requested (if cryptos)
-    let found1 = (isForexPairingCoin1) ? true : false;
-    let found2 = (isForexPairingCoin2) ? true : false;
-    if (!found1 || !found2) {
-      for (let i = 0, len = cgArrayDictParsed.length; i < len; i++) {
-        if (!found1 && cgArrayDictParsed[i].symbol.toUpperCase() == coin1) {
-          found1 = true;
-        }
-        if (!found2 && cgArrayDictParsed[i].symbol.toUpperCase() == coin2) {
-          found2 = true;
-        }
-      }
-    }
-
-    //if both IDs were found, grab price, %change, and name data from API and/or the forex rate cache
-    if (found1 && found2) {
-      (async () => {
-        let cgData, cgData2, price1, price2;
-        if (isForexPairingCoin1) {
-          price1 = 1 / forexRates[coin1];
-        }
-        else {
-          cgData = await getPriceCoinGecko(coin1, 'usd', channel, 'convert');
-        }
-        if (isForexPairingCoin2) {
-          price2 = 1 / forexRates[coin2];
-        }
-        else {
-          cgData2 = await getPriceCoinGecko(coin2, 'usd', channel, 'convert');
-        }
-
-        // A coin can be listed but have no usable cached price (de-listed or inactive listings carry
-        // a null current_price). Report that instead of computing with NaN.
-        const missingCoin = (!isForexPairingCoin1 && !cgData) ? coin1
-          : (!isForexPairingCoin2 && !cgData2) ? coin2
-            : null;
-        if (missingCoin) {
-          const noPriceMessage = `Sorry, no current price is available for **${missingCoin}**. It may be de-listed or inactive on CoinGecko.`;
-          if (interaction) await interaction.editReply(noPriceMessage);
-          else if (channel) channel.send(noPriceMessage);
-          return;
-        }
-
-        let builtMessage = '';
-        let amount2;
-        if (cgData2) {
-          for (let i = 0; i < cgData2[0].length; i++) {
-            //select the prices from the API response and then calculate the converted amount
-            if (!isForexPairingCoin1) price1 = parseFloat(cgData[0][0]).toFixed(8);
-            price2 = parseFloat(cgData2[0][i]).toFixed(8);
-            let name = cgData2[2][i];
-            amount2 = (amount * price1) / (price2);
-            if (cgData2[0].length > 1)
-              builtMessage += '`' + amount + ' ' + coin1 + ' ` ➪ ` ' + numberWithCommas(amount2.toFixed(6)) + ' ' + coin2 + '` (' + name.toUpperCase() + ')\n';
-            else
-              builtMessage += '`' + amount + ' ' + coin1 + ' ` ➪ ` ' + numberWithCommas(amount2.toFixed(6)) + ' ' + coin2 + '`';
-          }
-        }
-        else {
-          if (!isForexPairingCoin1) price1 = parseFloat(cgData[0][0]).toFixed(8);
-          amount2 = (amount * price1) / (price2);
-          builtMessage += '`' + amount + ' ' + coin1 + ' ` ➪ ` ' + numberWithCommas(amount2.toFixed(6)) + ' ' + coin2 + '`';
-        }
-
-        if (interaction) {
-          await interaction.editReply(builtMessage);
-        }
-        else {
-          channel.send(builtMessage);
-        }
-      })().catch(err => {
-        // This IIFE is detached from the try/catch around it, so without this the deferred reply
-        // would simply never be edited and the command would appear to hang.
-        console.error('Issue with currency conversion command! Details: ' + err);
-        if (interaction) {
-          interaction.editReply('Sorry, there was an issue processing the conversion command at this time. Try again later!').catch(() => { });
-        }
-        else if (channel) {
-          channel.send('Sorry, there was an issue processing the conversion command at this time. Try again later!');
-        }
-      });
-    }
-    else {
-      // Name which side was not found, with suggestions, rather than "one or more of your coins".
-      const missing = [!found1 && coin1, !found2 && coin2].filter(Boolean);
-      coinsNotFoundPayload(missing, { interaction, command: 'convert', footer: '\nFiat currencies work too, e.g. `usd` or `eur`.' })
-        .then(payload => interaction ? interaction.editReply(payload) : channel.send(payload))
-        .catch(err => console.log(pc.red('Could not send the conversion not-found reply: ') + pc.cyan(err && err.message ? err.message : err)));
-    }
-  }
-  catch (err) {
-    console.error('Issue with currency conversion command! Details: ' + err);
-    // reply to user if this was an interaction
-    if (interaction) {
-      interaction.editReply('Sorry, there was an issue processing the conversion command at this time. Try again later!');
-    }
-    else {
-      channel.send('Sorry, there was an issue processing the conversion command at this time. Try again later!');
-    }
-    return;
-  }
+async function priceConversionTool(from, to, amount, interaction) {
+  const result = await convertAmount({ from, to, amount }, aiMarketDeps());
+  if (result.error) return interaction.editReply(result.error);
+  const label = side => side.name ? side.name + ' (' + side.code + ')' : side.code;
+  return interaction.editReply(`${amount} ${label(result.from)} → **${result.result} ${label(result.to)}**`);
 }
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Tags handler function
-
-// Persist the tags cache. tagsJSON is already the source of truth in memory, so the old
-// write-then-read-it-straight-back-in round trip was pure overhead on every mutation.
-//
-// Writes are chained rather than run concurrently: two tag edits landing together would otherwise
-// race on the same temp file, and one rename could publish a half-written snapshot. The unique
-// temp name makes that impossible even if a write somehow escapes the chain.
-let tagsSaveChain = Promise.resolve();
-let tagsSaveCounter = 0;
-
-async function writeTagsSnapshot() {
-  const finalPath = 'tags.json';
-  const tempPath = `${finalPath}.${process.pid}.${tagsSaveCounter++}.tmp`;
-  // Serialized inside the chained task, so each write persists the state current at its turn.
-  const json = JSON.stringify(tagsJSON);
-  try {
-    await fs.promises.writeFile(tempPath, json, 'utf8');
-    await fs.promises.rename(tempPath, finalPath);
-  }
-  catch (err) {
-    await fs.promises.unlink(tempPath).catch(() => { /* no temp file to clean up */ });
-    throw err;
-  }
-}
-
-function saveTagsToFile() {
-  const result = tagsSaveChain.then(writeTagsSnapshot);
-  // The chain we hold onto must always settle successfully. Storing the rejected promise instead
-  // would make every later .then() skip its write, so one failed save would disable saving entirely.
-  tagsSaveChain = result.catch(() => { });
-  return result;
-}
-
-function tagsEngine(channel, author, timestamp, guild, command, tagName, tagLink, memberPermissions) {
-
-  console.log(pc.green('Tags engine called by ' + pc.yellow(author.username) + ' with command:tagname:link ' + pc.cyan(command) + ':' + pc.cyan(tagName) + ':' + pc.cyan(tagLink)));
-
-  let valid = false;
-  let validTag = false;
-  let name = null;
-  let tag = null;
-  let resultName = null;
-  let resultTag = null;
-  let resultAuthorName = null;
-  let resultAuthorAvatar = null;
-  let resultAuthorId = null;
-  let resultTimestamp = null;
-  let tagList = [];
-
-  if (command && tagName && tagLink && validURL(tagLink)) {
-    name = tagName.toString().toLowerCase();
-    tag = tagLink;
-    valid = true;
-  }
-
-  if (tagName && !validURL(tagName)) {
-    validTag = true;
-  }
-
-  if (command === 'createtag' && valid) {
-    //load current tags cache and set checkup flag
-    let obj = tagsJSON;
-    let tags = tagsJSON.tags;
-    let fail = false;
-
-    //collision detection for creating tags that already exist
-    for (let i = 0; i < tags.length; i++) {
-      if (tags[i].guild === guild.id && !fail) {
-        if (name === tags[i].tagName.toLowerCase()) {
-          channel.send('That tag already exists! Use a different name and try again.');
-          fail = true;
-        }
-      }
-    }
-
-    if (!fail) {
-      //proceed to create the new tag upon all checks succeeding
-      obj.tags.push({
-        guild: guild.id,
-        authorName: author.username,
-        authorAvatar: author.displayAvatarURL(),
-        authorId: author.id,
-        timestamp: timestamp,
-        tagName: name,
-        tagLink: tag
-      }); //add a fresh tag
-      tagsJSON = obj;
-      saveTagsToFile().catch(err => console.log(pc.red('Failed to save tags: ' + pc.cyan(err))));
-      console.log(pc.blue('Tag ' + '"' + tagName + '"' + ' created!'));
-      channel.send('Tag ' + '"' + tagName + '"' + ' created!');
-    }
-
-  } else if (command === 'deletetag' && validTag) {
-    let tags = tagsJSON.tags;
-    for (let i = 0; i < tags.length; i++) {
-      if (tags[i].guild === guild.id) {
-        if (tagName.toString().toLowerCase() === tags[i].tagName) {
-          // Only the tag's creator or a moderator may delete it. Matching on guild + name alone let
-          // any member of the server delete anyone else's tag.
-          const isOwner = tags[i].authorId && tags[i].authorId === author.id;
-          const isModerator = memberPermissions
-            ? (memberPermissions.has(PermissionFlagsBits.ManageMessages) || memberPermissions.has(PermissionFlagsBits.ManageGuild))
-            : false;
-          if (!isOwner && !isModerator) {
-            channel.send(`Only the creator of "${tags[i].tagName}" (or a moderator with Manage Messages) can delete it.`);
-            return;
-          }
-
-          resultName = tags[i].tagName;
-          tags.splice(i, 1);
-          tagsJSON.tags = tags;
-          saveTagsToFile().catch(err => console.log(pc.red('Failed to save tags: ' + pc.cyan(err))));
-          channel.send('Tag ' + '"' + resultName + '"' + ' deleted.');
-          console.log(pc.blue('Tag ' + '"' + pc.yellow(tagName) + '"' + ' deleted!'));
-          return;
-        }
-      }
-    }
-    channel.send(`No tag named "${tagName}" exists in this server.`);
-
-  } else if (command === 'taglist') {
-    let tags = tagsJSON.tags;
-    let found = false;
-    for (let i = 0; i < tags.length; i++) {
-      if (tags && (tags[i].guild === guild.id)) {
-        tagList.push(tags[i].tagName);
-        found = true;
-      }
-    }
-    if (!found) {
-      channel.send('There are no tags in this server! Feel free to make one using `/tag create`');
-    }
-    else {
-      let message = '';
-      tagList.forEach(function (item) {
-        message += item + ', ';
-      });
-
-      // check against discord's embed field size limit and split if necessary
-      if (message.length <= 1024) {
-
-        const embed = new EmbedBuilder()
-          .setAuthor({ name: 'Tsuki Tags', iconURL: 'https://i.imgur.com/r6yCs2T.png' })
-          .addFields(
-            { name: 'Available tags in this server: ', value: message.substring(0, message.length - 2), inline: false }
-          )
-          .setColor('#1b51be')
-          .setFooter({ text: 'To see a tag, use  /tag view' });
-
-        channel.send({ embeds: [embed] }).catch(function (reject) {
-          channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-          console.log(pc.red('Error sending taglist! : ' + pc.cyan(reject)));
-        });
-      }
-      else {
-        const pages = message.match(/.{1,1024}/g); //array of the 1024 character chunks of text
-        let blockCursor = 1;
-        const blockMax = pages.length;
-
-        pages.forEach(function (element) {
-          // special case for the final page. This one will remove the trailing the commas in the list.
-          if (blockMax === blockCursor) {
-            const embed = new EmbedBuilder()
-              .setAuthor({ name: 'Tsuki Tags', iconURL: 'https://i.imgur.com/r6yCs2T.png' })
-              .addFields(
-                { name: 'Available tags in this server (PAGE ' + blockCursor + '): ', value: element.substring(0, element.length - 2), inline: false }
-              )
-              .setColor('#1b51be')
-              .setFooter({ text: 'To see a tag, use  /tag view' });
-
-            channel.send({ embeds: [embed] }).catch(function (reject) {
-              channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-              console.log(pc.red('Error sending taglist! : ' + pc.cyan(reject)));
-            });
-          }
-
-          else {
-            const embed = new EmbedBuilder()
-              .setAuthor({ name: 'Tsuki Tags', iconURL: 'https://i.imgur.com/r6yCs2T.png' })
-              .addFields(
-                { name: 'Available tags in this server (PAGE ' + blockCursor + '): ', value: element, inline: false }
-              )
-              .setColor('#1b51be')
-              .setFooter({ text: 'To see a tag, use  /tag view' });
-
-            channel.send({ embeds: [embed] }).catch(function (reject) {
-              channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-              console.log(pc.red('Error sending taglist! : ' + pc.cyan(reject)));
-            });
-            blockCursor++;
-          }
-        });
-      }
-    }
-
-  } else if (command === 'tag' && validTag) {
-    let tags = tagsJSON.tags;
-    for (let i = 0; i < tags.length; i++) {
-      if (tags[i].guild === guild.id) {
-        if (tagName.toString().toLowerCase() === tags[i].tagName) {
-          resultAuthorAvatar = tags[i].authorAvatar;
-          resultAuthorName = tags[i].authorName;
-          resultAuthorId = tags[i].authorId;
-          resultName = tags[i].tagName;
-          resultTag = tags[i].tagLink;
-          resultTimestamp = tags[i].timestamp;
-          break;
-        }
-      }
-    }
-
-    if (null === resultName) {
-      channel.send('That tag doesn\'t exist!');
-      return;
-    }
-
-    // Build and send the tag embed, using the provided footer icon (the creator's current avatar when available)
-    const sendTagEmbed = (iconURL) => {
-      const tagFooter = { text: resultAuthorName || 'Tsuki Tags' };
-      if (iconURL) tagFooter.iconURL = iconURL;
-
-      const embed = new EmbedBuilder()
-        .setAuthor({ name: 'Tsuki Tags', iconURL: 'https://i.imgur.com/r6yCs2T.png' })
-        .addFields(
-          { name: 'Tag: "' + resultName + '"', value: resultTag, inline: false }
-        )
-        .setImage(resultTag)
-        .setColor('#1b51be')
-        .setTimestamp(resultTimestamp)
-        .setFooter(tagFooter);
-
-      channel.send({ embeds: [embed] }).catch(function (reject) {
-        channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-        console.log(pc.red('Error sending tag! : ' + pc.cyan(reject)));
-      });
-    };
-
-    // Retrieve the creator's current avatar live if we have their ID, otherwise fall back to the stored avatar
-    if (resultAuthorId) {
-      guild.client.users.fetch(resultAuthorId)
-        .then(user => sendTagEmbed(user.displayAvatarURL()))
-        .catch(() => sendTagEmbed(resultAuthorAvatar));
-    } else {
-      sendTagEmbed(resultAuthorAvatar);
-    }
-
-  } else {
-    channel.send('**Here\'s how to use Tsuki tags:**\n ' +
-      ':small_blue_diamond: To make a new tag: `/tag create name:<name> link:<url>`\n' +
-      ':small_blue_diamond: To view a tag: `/tag view name:<name>`\n' +
-      ':small_blue_diamond: To list every tag in this server: `/tag list`\n' +
-      ':small_blue_diamond: To delete a tag you created: `/tag delete name:<name>`');
-    return;
-  }
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-// From the etherscan api, get the balance
-// for a given ethereum address. The balance is returned
-// in weis.
 
 async function getEtherBalance(author, address, channel, action = 'b') {
-
-  if (action === 'b') {
-    console.log(pc.green(`Etherscan balance lookup called in: ${pc.cyan(describeGuild(channel))} by ${pc.yellow(author.username)}`));
-    const res = await fetch(`https://api.etherscan.io/v2/api?chainid=1&module=account&action=balance&address=${encodeURIComponent(address)}&tag=latest&apikey=${keys.etherscan}`);
-    if (res.ok) {
-      const balance = await res.json();
-      if (balance.status === '1' && !isNaN(balance.result)) {
-        channel.send(`The total ether registered for ${address} is: \`${balance.result / 1000000000000000000} ETH\`.`);
-      }
-      else {
-        console.log(pc.red('Issue fetching account balance from etherscan:'), balance.message, balance.result);
-        channel.send('There\'s an issue with fetching account balance from etherscan. Please try again later.');
-        return;
-      }
-    }
-    else {
-      console.log(pc.red('Issue fetching account balance from etherscan:'), res.status);
-      channel.send('There\'s an issue with fetching account balance from etherscan. Please try again later.');
-      return;
-    }
-  } else if (action === 'ens') {
-    // Awaited with a catch: an unreachable Infura endpoint or a malformed name used to reject with
-    // nothing attached, which left the caller's deferred reply hanging forever.
-    let owner;
-    try {
-      owner = await getEnsOwner(ethereumRpcUrl, address);
-    }
-    catch (err) {
-      console.log(pc.red('ENS lookup failed: ' + pc.cyan(err && err.message ? err.message : err)));
-      channel.send('Sorry, I couldn\'t look up that ENS name right now. Please try again later.');
-      return;
-    }
-
-    // check for unregistered ENS name, and then send not found notification and ENS link to potentially register that name
-    if (owner == '0x0000000000000000000000000000000000000000') {
-      console.log(pc.green(`Etherscan ENS registration sent for ${pc.yellow(address)} in ${pc.cyan(describeGuild(channel))}`));
-      const addy = 'https://app.ens.domains/name/' + encodeURIComponent(address);
-      const embed = new EmbedBuilder()
-        .setTitle('That ENS name is not yet registered!')
-        .setDescription(`Want to make it yours?  [CLICK HERE!](${addy})`)
-        .setThumbnail('https://imgur.com/jUMEIgL.png')
-        .setColor('#1b51be');
-      channel.send({ embeds: [embed] }).catch(function (reject) {
-        channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-        console.log(pc.red(`Error sending etherscan command's ENS not found message embed! : ${pc.cyan(reject)}`));
-      });
-    }
-    else {
-      await getEtherBalance(author, owner, channel);
-    }
+  if (action !== 'tx' && !hasKeccak) {
+    return channel.fail('ETH address and ENS lookups are unavailable. The bot needs a Node.js build with Keccak-256.');
   }
-  else {
-    console.log(pc.green(`Etherscan txn lookup called in: ${pc.cyan(describeGuild(channel))} by ${pc.yellow(author.username)}`));
-    const res = await fetch(`https://api.etherscan.io/v2/api?chainid=1&module=proxy&action=eth_blockNumber&apikey=${keys.etherscan}`);
-    const res2 = await fetch(`https://api.etherscan.io/v2/api?chainid=1&module=proxy&action=eth_getTransactionByHash&txhash=${encodeURIComponent(address)}&apikey=${keys.etherscan}`);
-    if (res.ok && res2.ok) {
-      const block = await res.json();
-      const tx = await res2.json();
-      if (tx.result !== null) {
-        if (tx.result.blockNumber !== null) {
-          channel.send('Transaction included in block `' + hexToNumber(tx.result.blockNumber) + '`.' +
-            (block.result ? ' Confirmations: `' + (1 + hexToNumber(block.result) - hexToNumber(tx.result.blockNumber)) + '`' : ''));
-        } else {
-          channel.send('Transaction not yet mined.');
-        }
-      } else {
-        channel.send('Transaction not found. (Neither mined nor broadcasted.)');
-      }
+  if (action === 'ens') {
+    if (!keys.infura) return channel.fail('ENS resolution is not configured.');
+    let wallet;
+    try { wallet = await resolveEns(ethereumRpcUrl, address); }
+    catch { return channel.fail('Unable to resolve the ENS name right now.'); }
+    if (!wallet) {
+      const owner = await getEnsOwner(ethereumRpcUrl, address);
+      return channel.send(/^0x0{40}$/.test(owner) ? 'No registration found.' : 'No ETH address record is set.');
     }
-    else {
-      console.log(pc.red('Issue fetching transaction details from etherscan:'), res.status, res2.status);
-      channel.send('There\'s an issue with fetching transaction details from etherscan. Please try again later.');
-      return;
-    }
+    address = wallet;
   }
+  if (!keys.etherscan) return channel.fail('Etherscan is not configured.');
+  const query = async params => {
+    const response = await fetch('https://api.etherscan.io/v2/api?' + new URLSearchParams({
+      chainid: '1', ...params, apikey: keys.etherscan
+    }));
+    if (!response.ok) throw new Error('Etherscan unavailable');
+    const body = await response.json();
+    if (body.error || body.status === '0' || body.result === undefined) throw new Error('Invalid Etherscan response');
+    return body.result;
+  };
+  if (action === 'tx') {
+    const tx = await query({ module: 'proxy', action: 'eth_getTransactionByHash', txhash: address });
+    if (tx === null) return channel.send('Transaction not found.');
+    if (tx.blockNumber === null) return channel.send('Transaction pending.');
+    const block = hexToNumber(tx.blockNumber);
+    const head = hexToNumber(await query({ module: 'proxy', action: 'eth_blockNumber' }));
+    if (!Number.isSafeInteger(block) || !Number.isSafeInteger(head) || head < block) throw new Error('Invalid block');
+    return channel.send(`Transaction included in block ${block}. Confirmations: ${1 + head - block}.`);
+  }
+  if (!isAddress(address)) return channel.fail('Invalid ETH address checksum.');
+  const wei = await query({ module: 'account', action: 'balance', address, tag: 'latest' });
+  if (!/^\d+$/.test(wei)) throw new Error('Invalid ETH balance');
+  const digits = String(wei).padStart(19, '0');
+  return channel.send(`${address} · ${digits.slice(0, -18)}.${digits.slice(-18).replace(/0+$/, '') || '0'} ETH`);
 }
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Collect Ethereum gas tracking stats
-// from Etherscan.
-
 
 async function getEtherGas(channel, author, interaction) {
-
-  //console.log(chalk.green('Etherscan gas data requested by ' + chalk.yellow(author.username)));
-
-  const res = await fetch(`https://api.etherscan.io/v2/api?chainid=1&module=gastracker&action=gasoracle&apikey=${keys.etherscan}`)
-    .catch(function (error) {
-      // handle fetch error
-      console.log(pc.red('Error encountered during fetch for Etherscan gas command: ' + error));
-      channel.send('Sorry, there is temporarily an issue with the gas command. Try again later.');
-    });
-  if (res && res.ok) {
-    const data = await res.json();
-    if (data.status !== '1' || typeof data.result !== 'object') {
-      console.log(pc.red('Issue fetching gas data from etherscan:'), data.message, data.result);
-      const errMsg = 'There\'s an issue with fetching gas data from etherscan. Please try again later.';
-      if (interaction) { interaction.reply(errMsg); } else { channel.send(errMsg); }
-      return;
-    }
-    // Format a gas value to a max of 3 decimal places, but show more precision if 3 places would round to all zeros
-    const formatGas = (value) => {
-      const num = parseFloat(value);
-      if (isNaN(num)) return value;
-      if (num === 0) return '0';
-      const formatted = num.toFixed(3);
-      if (parseFloat(formatted) === 0) {
-        // 3 decimals would round the value away, so show 3 significant figures instead
-        let precise = num.toPrecision(3);
-        if (precise.includes('e')) precise = num.toFixed(20).replace(/0+$/, '');
-        return precise;
-      }
-      // trim any trailing zeros from the 3-decimal value
-      return formatted.replace(/\.?0+$/, '');
-    };
-
-    // assemble the final message as message embed object
-    const embed = new EmbedBuilder()
-      .setTitle('Ethereum Gas Tracker')
-      .addFields(
-        { name: 'Slow:', value: `${formatGas(data.result.SafeGasPrice)} gwei\n~ 10 minutes \u200B\u200B`, inline: true },
-        { name: 'Average:', value: `${formatGas(data.result.ProposeGasPrice)} gwei\n~ 3 minutes \u200B\u200B`, inline: true },
-        { name: 'Fast:', value: `${formatGas(data.result.FastGasPrice)} gwei\n~ 30 seconds \u200B\u200B`, inline: true }
-      )
-      .setColor('#1b51be')
-      .setThumbnail('https://kittyhelper.co/local/templates/main/images/ETHgas.png')
-      .setFooter({ text: 'Powered by Etherscan', iconURL: 'https://etherscan.io/images/brandassets/etherscan-logo-circle.png' });
-
-    // Send it
-    try {
-      if (interaction) {
-        interaction.reply({ embeds: [embed] });
-      }
-      else {
-        channel.send({ embeds: [embed] });
-      }
-    }
-    catch (reject) {
-      if (interaction) {
-        interaction.reply('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-      }
-      else {
-        channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-      }
-      console.log(pc.red('Error sending eth gas response embed: ' + pc.cyan(reject)));
-    }
-  }
+  if (!keys.etherscan) return makeResponder(interaction).fail('Gas tracking is not configured.');
+  const gas = await aiMarketDeps().ethGas();
+  if (gas.error || ![gas.safe_gwei, gas.standard_gwei, gas.fast_gwei].every(Number.isFinite)) throw new Error('Gas lookup failed');
+  return interaction.editReply(`**Ethereum gas · gwei**\nSlow ${gas.safe_gwei} · Average ${gas.standard_gwei} · Fast ${gas.fast_gwei} · Etherscan`);
 }
 
-//------------------------------------------
-//------------------------------------------
-
-// Send top 5 biggest gainer and loser
-// coins of the past 24hrs
-
-function getBiggestMovers(channel, author) {
+function getBiggestMovers(channel) {
 
   //don't let command run if cache is still updating for the first time
   if (cacheUpdateRunning) {
-    channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-    console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-    return;
+    return channel.fail('Market data is still loading.');
   }
 
   // filter out coins that don't have BOTH a valid mc rank AND 24h % change.
@@ -2424,14 +839,13 @@ function getBiggestMovers(channel, author) {
   // forward to the prices command
   const top5 = cgdatatemp.slice(0, 5);
   const bottom5 = cgdatatemp.slice(cgdatatemp.length - 5, cgdatatemp.length);
-  const preparedArr = top5.concat(bottom5);
+  const preparedArr = [...new Set(top5.concat(bottom5))];
   let idArr = [];
   preparedArr.forEach((value) => {
     idArr.push(value.id);
   });
   const sent = getPriceCG(idArr, channel, 'm');
 
-  console.log(pc.green('CoinGecko biggest movers command called in: ' + pc.yellow(describeGuild(channel)) + ' by ' + pc.yellow(author.username)));
   return sent;
 }
 
@@ -2440,250 +854,32 @@ function getBiggestMovers(channel, author) {
 //------------------------------------------
 
 // Send Coin360 coins heatmap
-function sendCoin360Heatmap(message, interaction) {
-
-  //console.log(`${chalk.green('Coin360 heatmap command called by:')} ${chalk.yellow(message.member.user.tag)}`);
-
-  // Hmap image is cached in 30 min cycles by scheduler, we just need to send it here
-
-  if (interaction) {
-    // The cached image is missing until the first successful capture (and after a failed one), so
-    // this can reject. Without the catch the user is left with a spinner and no reply at all.
-    interaction.reply({
-      files: [{
-        attachment: 'chartscreens/generated-charts/hmap.png',
-        name: 'hmap.png'
-      }]
-    }).catch(function (error) {
-      console.log(pc.red('Error sending hmap image: ' + error));
-      interaction.reply('Sorry, the heatmap image isn\'t available right now. It refreshes every 30 minutes, so please try again shortly.')
-        .catch(() => interaction.editReply('Sorry, the heatmap image isn\'t available right now. Please try again shortly.').catch(() => { }));
-    });
+async function getMarketCap(input, interaction) {
+  if (!input) {
+    const { data } = await cgGlobal();
+    return interaction.editReply(`Global market cap **${market.money(data.total_market_cap.usd)}** · BTC ${data.market_cap_percentage.btc.toFixed(2)}% · ETH ${data.market_cap_percentage.eth.toFixed(2)}%`);
   }
-  else {
-    message.channel.send({
-      files: [{
-        attachment: 'chartscreens/generated-charts/hmap.png',
-        name: 'hmap.png'
-      }]
-    }).catch(function (error) {
-      console.log(pc.red('Error sending hmap image: ' + error));
-      message.channel.send('Sorry, I was unable to send the heatmap image. Please try again later.');
-    });
-  }
+  const coin = await resolveCoin(input);
+  if (!coin) return interaction.editReply(await coinNotFoundMessage(input, { interaction, command: 'mc' }));
+  const fields = [
+    ['Market cap', market.money(coin.market_cap)], ['Volume', market.money(coin.total_volume)],
+    ['Rank', coin.market_cap_rank], ['Price', market.money(coin.current_price)],
+    ['BTC', convertToBTCPrice(coin.current_price)], ['ETH', convertToETHPrice(coin.current_price)],
+    ['Circulating supply', coin.circulating_supply], ['Total supply', coin.total_supply], ['Max supply', coin.max_supply],
+    ...['1h','24h','7d','30d','1y'].map(period => {
+      const change = coin['price_change_percentage_' + period + '_in_currency'];
+      return [period, Number.isFinite(change) ? change.toFixed(2) + '%' : null];
+    })
+  ];
+  const embed = new EmbedBuilder().setTitle(assetLabel(coin).slice(0, 256)).setColor('#1b51be')
+    .setDescription(quoteAge(coin)).addFields(fields.map(([name, value]) => ({
+      name, value: value == null || Number.isNaN(value) ? 'n/a' : String(value), inline: true
+    })));
+  if (coin.image) embed.setThumbnail(coin.image);
+  return interaction.editReply({ embeds: [embed] });
 }
 
 
-//------------------------------------------
-//------------------------------------------
-
-// Function for getting total market cap data and BTC/ETH dominance from CG
-
-async function getMarketCap(message, interaction) {
-
-  //console.log(chalk.yellow(message.author.username) + chalk.green(' requested global market cap data'));
-
-  // don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning) {
-    if (interaction) {
-      interaction.reply(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      return;
-    }
-    else {
-      message.channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-      return;
-    }
-  }
-
-  await cgGlobal().then((data) => {
-    // One .data level, not two: the old package added an envelope on top of the API's own
-    // { data: ... } response. cgGlobal returns the API response as-is.
-    const mcTotalUSD = data.data.total_market_cap.usd;
-    let ethMarketCap;
-    for (let i = 0; i < cgArrayDictParsed.length; i++) { if (cgArrayDictParsed[i].id == 'ethereum') { ethMarketCap = cgArrayDictParsed[i].market_cap; break; } }
-    const btcDominance = parseFloat((cgArrayDict.BTC.market_cap / mcTotalUSD) * 100).toFixed(2);
-    const ethDominance = parseFloat((ethMarketCap / mcTotalUSD) * 100).toFixed(2);
-    if (interaction) {
-      interaction.reply(`**[all]** \`$ ${numberWithCommas(mcTotalUSD)} \` BTC dominance: \`${btcDominance}%\`,  ETH dominance: \`${ethDominance}%\``);
-    }
-    else {
-      message.channel.send(`**[all]** \`$ ${numberWithCommas(mcTotalUSD)} \` BTC dominance: \`${btcDominance}%\`,  ETH dominance: \`${ethDominance}%\``);
-    }
-  });
-}
-
-
-
-//------------------------------------------
-//------------------------------------------
-
-// Function for getting market cap data of a specific coin from CG
-
-function getMarketCapSpecific(message, interaction) {
-
-  //don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning) {
-    if (interaction) {
-      interaction.editReply(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      return;
-    }
-    else {
-      message.channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-      return;
-    }
-  }
-
-  let cur = '';
-  if (interaction) {
-    cur = message;
-  }
-  else {
-    //cut the command prefixes and any leading/trailing spaces
-    cur = message.content.toLowerCase().replace('.tb', '').replace('-t ', '').replace('mc', '').trimStart().trimEnd();
-    cur = cur.toUpperCase();
-  }
-
-  //if (cur === 'HAMMER') { message.channel.send('https://youtu.be/otCpCn0l4Wo?t=14'); return; }
-
-  //collect and process cached cg api data 
-  (async () => {
-    //console.log(chalk.yellow(message.author.username) + chalk.green(' requested MC of: ' + chalk.cyan(cur)));
-    let success = false;
-    const ticker = cgArrayDictParsed;
-    const j = ticker.length;
-    for (let i = 0; i < j; i++) {
-      if (ticker[i].symbol.toUpperCase() === cur || ticker[i].name.toUpperCase() === cur || ticker[i].market_cap_rank + '' === cur) {
-        const name = ticker[i].name;
-        const slug = ticker[i].id;
-        const price = ticker[i].current_price;
-        const percent = ticker[i].price_change_percentage_24h_in_currency;
-        const rank = ticker[i].market_cap_rank;
-        const percent7 = ticker[i].price_change_percentage_7d_in_currency;
-        const percent30 = ticker[i].price_change_percentage_30d_in_currency;
-        const percent1y = ticker[i].price_change_percentage_1y_in_currency;
-        //const mcappercent = ticker[i].market_cap_change_percentage_24h;
-        //const ath = ticker[i].ath;
-        //const athdate = (ticker[i].ath_date) ? ticker[i].ath_date.substring(0, 10) : ticker[i].ath_date;
-        //const percentath = ticker[i].ath_change_percentage;
-        //const low24hr = ticker[i].low_24h;
-        //const high24hr = ticker[i].high_24h;
-        const symbol = ticker[i].symbol.toUpperCase();
-        const volume = ticker[i].total_volume;
-        const marketcap = ticker[i].market_cap;
-        const supply = ticker[i].circulating_supply;
-        const totalSupply = ticker[i].total_supply;
-        const maxSupply = ticker[i].max_supply;
-        const percent1h = ticker[i].price_change_percentage_1h_in_currency;
-        let logoColor = '#1b51be';
-        let priceETH, priceBTC;
-        if (symbol == 'ETH') { priceETH = 1; } else { priceETH = convertToETHPrice(price).toFixed(6); }
-        if (symbol == 'BTC') { priceBTC = 1; } else { priceBTC = convertToBTCPrice(price).toFixed(8); }
-
-        // TODO: Need to add these commented data fields to the message still, but need to figure out a way to make it look pretty first
-
-        //checking for missing data and generating the text lines that will be used in the final response message
-        const l1 = (rank) ? `MC Rank: #${rank}\n` : 'MC Rank: n/a\n';
-        const l2 = (marketcap) ? `Market Cap: ${abbreviateNumber(parseInt(marketcap), 1)} USD\n` : 'Market Cap: n/a\n';
-        const l3 = (volume) ? `24hr volume: ${abbreviateNumber(parseInt(volume), 1)} USD\n` : '24hr volume: n/a\n';
-        const l4 = (supply) ? `In Circulation: ${numberWithCommas(parseInt(supply))} ${symbol}\n` : 'In Circulation: n/a\n';
-        const l5 = (totalSupply) ? `Total Supply: ${numberWithCommas(parseInt(totalSupply))} ${symbol}\n` : 'Total Supply: n/a\n';
-        const l6 = (maxSupply) ? `Max Supply: ${numberWithCommas(parseInt(maxSupply))} ${symbol}\n` : 'Max Supply: n/a\n';
-        const l71 = (price) ? `USD: \`${trimDecimalPlaces(parseFloat(price).toFixed(6))}\`\n` : 'USD: n/a\n';
-        //const l72 = (price)       ?  `24h H: \`${trimDecimalPlaces(parseFloat(high24hr).toFixed(6))}\`\n`      : `24h H: n/a\n`;
-        //const l73 = (price)       ?  `24h L: \`${trimDecimalPlaces(parseFloat(low24hr).toFixed(6))}\`\n`       : `24h L: n/a\n`;
-        //const l74 = (ath)         ?  `ATH: \`${trimDecimalPlaces(ath)} \`\n`                                   : `ATH: n/a\n`;
-        const l75 = (price) ? `BTC: \`${trimDecimalPlaces(priceBTC)}\`\n` : 'BTC: n/a\n';
-        const l76 = (price) ? `ETH: \`${trimDecimalPlaces(priceETH)}\`` : 'ETH: n/a';
-        const l81 = (percent1h || percent1h == 0) ? `1h: \u200B\u200B\u200B\u200B  \`${parseFloat(percent1h).toFixed(2)}%\`\n` : '1h:  n/a\n';
-        const l82 = (percent || percent == 0) ? `24h: \`${parseFloat(percent).toFixed(2)}%\`\n` : '24h: n/a\n';
-        const l83 = (percent7 || percent7 == 0) ? `7d: \u200B\u200B\u200B\u200B  \`${parseFloat(percent7).toFixed(2)}%\`\n` : '7d:  n/a\n';
-        const l84 = (percent30 || percent30 == 0) ? `1m: \`${parseFloat(percent30).toFixed(2)}%\`\n` : '1m: n/a\n';
-        const l85 = (percent1y || percent1y == 0) ? `1y: \u200B \`${parseFloat(percent1y).toFixed(2)}%\`` : '1y: n/a';
-        //l86 = (mcappercent || mcappercent == 0) ?  `MC 24h: \`${parseFloat(mcappercent).toFixed(2)}%\`\n`                    : `MC 24h: n/a\n`;
-        //l87 = (percentath || percentath == 0)  ?  `From ATH: \`${parseFloat(percentath).toFixed(2)}%\`\n`                   : `From ATH: n/a\n`;
-        //l88 = (athdate)     ?  `ATH day: \`${athdate}\``                                                 : `ATH day: n/a`;
-
-        //grabbing coin logo (defaults to CoinGecko logo if coin logo doesn't exist)
-        let logo = 'https://i.imgur.com/EnWbbrN.png';
-        for (let j = 0, len = metadata.data.length; j < len; j++) {
-          if (metadata.data[j].slug === slug) {
-            if (metadata.data[j].logo) {
-              logo = metadata.data[j].logo;
-              await colorAverager.getAverageColor(logo).then(color => {
-                logoColor = color.hex;
-              });
-            }
-          }
-        }
-
-        //assemble the final message as message embed object
-        const embed = new EmbedBuilder()
-          .addFields(
-            { name: name + ' (' + symbol + ')', value: l1 + l2 + l3 + l4 + l5 + l6, inline: false },
-            { name: 'Current Prices:', value: l71 + l75 + l76, inline: true },
-            { name: 'Price Changes:', value: l81 + l82 + l83 + l84 + l85, inline: true },
-          )
-          .setColor(logoColor)
-          .setThumbnail(logo)
-          .setFooter({ text: 'Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' });
-
-        //send it
-
-        if (interaction) {
-          await interaction.editReply({ embeds: [embed] });
-          success = true;
-        }
-        else {
-          try {
-            message.channel.send({ embeds: [embed] });
-            success = true;
-          }
-          catch (reject) {
-            message.channel.send('Sorry, I was unable to process this command. Make sure that I have full send permissions for embeds and messages and then try again!');
-            console.log(pc.red('Error sending MC response embed: ' + pc.cyan(reject)));
-          }
-        }
-        // Duplicate tickers are common on CoinGecko. Stop at the first (highest ranked) match rather
-        // than replying once per match, which rejected on every reply after the first.
-        break;
-      }
-    }
-    if (!success) {
-      if (interaction) {
-        await interaction.editReply('Sorry, I was unable to find that coin.');
-      }
-      else {
-        message.channel.send('Failed to find a CoinGecko coin associated with that input.\nTry again with either the full name, or the ticker symbol.');
-        console.log(pc.red(`Failed to find matching coin for input to mc command of: ${pc.cyan(cur)}`));
-      }
-    }
-  })().catch(err => {
-    console.log(pc.red('Error in getMarketCapSpecific: ' + pc.cyan(err)));
-    if (interaction) {
-      interaction.editReply('Sorry, something went wrong looking up that coin.').catch(() => { });
-    }
-  });
-}
-
-
-//------------------------------------------
-//------------------------------------------
-
-/* --------------------------------------------
-
-    Market math commands (/ath and /compare).
-
-    Both are answered entirely from the in-memory CoinGecko cache, so they cost no API calls.
-
-  -------------------------------------------- */
-
-// Guild name for log lines. Commands can be run in a DM, where there is no guild at all, so
-// reading channel.guild.name directly throws and takes the whole command down with it.
-function describeGuild(channel) {
-  return (channel && channel.guild && channel.guild.name) ? channel.guild.name : 'a DM';
-}
 
 // The ten highest ranked coins, as ticker symbols. The cache is rank-sorted but can carry
 // unranked entries ahead of rank 1, so this walks forward from wherever rank 1 actually sits.
@@ -2696,7 +892,7 @@ function getTop10Symbols() {
   });
   const top10 = [];
   for (let i = 0; i < 10; i++) {
-    if (cgArrayDictParsed[cursor + i]) top10.push(cgArrayDictParsed[cursor + i].symbol);
+    if (cgArrayDictParsed[cursor + i]) top10.push('id:' + cgArrayDictParsed[cursor + i].id);
   }
   return top10;
 }
@@ -2712,82 +908,12 @@ function findCachedCoinById(coinId) {
   return null;
 }
 
-/**
- * Finds a coin's CoinGecko id in the full listing, without spending a credit.
- *
- * cgCoinList holds {id, symbol, name} for every listed coin and is refreshed twice a day, so this
- * resolves coins the market cache never pre-loads. Exact symbol wins over exact name, and name is
- * only matched exactly: a substring match here would send "bit" to some random token.
- *
- * @param {string} query ticker, name, or CoinGecko id
- * @returns {string|null}
- */
-function resolveCoinIdFromList(query) {
-  const needle = (query || '').trim().toLowerCase();
-  if (!needle) return null;
-
-  let nameMatch = null;
-  let idMatch = null;
-  for (const coin of cgCoinList) {
-    if (!coin || !coin.symbol) continue;
-    if (coin.symbol.toLowerCase() === needle) return coin.id;
-    if (!idMatch && coin.id === needle) idMatch = coin.id;
-    if (!nameMatch && (coin.name || '').toLowerCase() === needle) nameMatch = coin.id;
-  }
-  return idMatch || nameMatch;
-}
-
-/**
- * Fetches full market data for one coin that is not in the cache.
- *
- * Costs one credit, which is the trade the page cap buys: instead of pre-loading 16,000 coins every
- * half hour on the chance someone asks, the rare request pays for itself. Results are held briefly
- * so a burst about the same coin does not repeat the charge.
- *
- * Returns the same shape as a cached coin, because callers cannot tell the two apart.
- *
- * @param {string} query
- * @returns {Promise<object|null>}
- */
-async function resolveCoinLive(query) {
-  const coinId = resolveCoinIdFromList(query);
-  if (!coinId) return null;
-
-  const cached = liveCoinCache.get(coinId);
-  if (cached && Date.now() - cached.at < LIVE_COIN_CACHE_MS) return cached.coin;
-
-  try {
-    const res = await cgFetch('/coins/markets?vs_currency=usd&ids=' + encodeURIComponent(coinId) +
-      '&price_change_percentage=1h,24h,7d,14d,30d,1y');
-    if (!res.ok) {
-      console.log(pc.yellow(`Live CoinGecko lookup for ${coinId} returned HTTP ${res.status}.`));
-      return null;
-    }
-    const data = await res.json();
-    const coin = Array.isArray(data) && data.length ? data[0] : null;
-    if (coin) {
-      liveCoinCache.set(coinId, { at: Date.now(), coin });
-      // Bounded so a long uptime cannot grow this without limit.
-      if (liveCoinCache.size > 500) {
-        liveCoinCache.delete(liveCoinCache.keys().next().value);
-      }
-    }
-    return coin;
-  }
-  catch (err) {
-    console.log(pc.yellow(`Live CoinGecko lookup for ${coinId} failed: ${err.message}`));
-    return null;
-  }
-}
-
-/**
- * The cache first, then one live lookup. Every command that needs market data for a user-named
- * coin should use this rather than findCachedCoin, so the page cap stays invisible to users.
- * @param {string} query
- * @returns {Promise<object|null>}
- */
 async function resolveCoin(query) {
-  return findCachedCoin(query) || await resolveCoinLive(query);
+  const coin = assets().matches(query)[0];
+  if (!coin) return null;
+  if (coin.current_price != null) return coin;
+  const found = await resolveCoinsByIds([coin.id]);
+  return found.get(coin.id) || null;
 }
 
 
@@ -2826,13 +952,13 @@ async function resolveCoinsByIds(coinIds) {
   for (let i = 0; i < missing.length; i += CHUNK_SIZE) {
     const chunk = missing.slice(i, i + CHUNK_SIZE);
     try {
-      const res = await cgFetch('/coins/markets?vs_currency=usd&ids=' + encodeURIComponent(chunk.join(',')) +
-        '&price_change_percentage=1h,24h,7d,14d,30d,1y');
+      const res = await sharedMarkets(chunk);
       if (!res.ok) {
         console.log(pc.yellow(`Batched CoinGecko lookup returned HTTP ${res.status}; those coins will show as unavailable.`));
         continue;
       }
-      for (const coin of await res.json()) {
+      for (const coin of res.data) {
+        coin.fetchedAt = Date.now();
         found.set(coin.id, coin);
         liveCoinCache.set(coin.id, { at: Date.now(), coin });
       }
@@ -2845,72 +971,16 @@ async function resolveCoinsByIds(coinIds) {
   return found;
 }
 
-/**
- * For each price input the market cache does not hold, every listed coin it could mean: all coins
- * sharing the ticker (resolveCoinIdFromList would take whichever id sorts first), else an exact
- * id or name. Capped so one batched request covers every input.
- * @param {Array<string>} inputs upper-cased tickers or names
- * @returns {Map<string, Array<string>>} input -> candidate CoinGecko ids
- */
-function uncachedCoinCandidates(inputs) {
-  const candidates = new Map();
-  let total = 0;
-  for (const input of new Set(inputs)) {
-    const needle = String(input || '').trim().toLowerCase();
-    if (!needle) continue;
-    const bySymbol = [];
-    const byIdOrName = [];
-    for (const coin of cgCoinList) {
-      if (!coin || !coin.id || !coin.symbol) continue;
-      if (coin.symbol.toLowerCase() === needle) bySymbol.push(coin.id);
-      else if (coin.id === needle || (coin.name || '').toLowerCase() === needle) byIdOrName.push(coin.id);
-    }
-    const ids = (bySymbol.length ? bySymbol : byIdOrName).slice(0, 25);
-    if (ids.length === 0 || total + ids.length > 250) continue;
-    total += ids.length;
-    candidates.set(input, ids);
+const inflightMarkets = new Map();
+function sharedMarkets(ids) {
+  const key = [...ids].sort().join(',');
+  if (!inflightMarkets.has(key)) {
+    inflightMarkets.set(key, cgFetch('/coins/markets?vs_currency=usd&ids=' + encodeURIComponent(key) +
+      '&price_change_percentage=1h,24h,7d,14d,30d,1y')
+      .then(async res => ({ ok: res.ok, status: res.status, data: res.ok ? await res.json() : [] }))
+      .finally(() => inflightMarkets.delete(key)));
   }
-  return candidates;
-}
-
-/**
- * Prices the candidates in one request and keeps, per input, the coin with the biggest market cap.
- * Coins CoinGecko returns without a price (dead listings) are skipped.
- * @param {Map<string, Array<string>>} candidates from uncachedCoinCandidates
- * @returns {Promise<Map<string, object>>} input -> coin
- */
-async function priceUncachedCoins(candidates) {
-  const found = await resolveCoinsByIds([...candidates.values()].flat());
-  const chosen = new Map();
-  for (const [input, ids] of candidates) {
-    const best = ids.map(id => found.get(id))
-      .filter(coin => coin && coin.current_price != null)
-      .sort((a, b) => (b.market_cap || 0) - (a.market_cap || 0))[0];
-    if (best) chosen.set(input, best);
-  }
-  return chosen;
-}
-
-/** Replies to an interaction, or edits the reply when it was already deferred or answered. */
-function replyOrEdit(interaction, payload) {
-  return (interaction.deferred || interaction.replied) ? interaction.editReply(payload) : interaction.reply(payload);
-}
-
-// Resolve user input (ticker, full name, or market cap rank) to a cached coin. Prefers an exact
-// ticker match, since that is what people almost always mean when symbols collide.
-function findCachedCoin(input) {
-  const query = (input || '').trim().toLowerCase();
-  if (!query) return null;
-
-  let nameMatch = null;
-  let rankMatch = null;
-  for (const coin of cgArrayDictParsed) {
-    if (!coin || !coin.symbol) continue;
-    if (coin.symbol.toLowerCase() === query) return coin;
-    if (!nameMatch && (coin.name || '').toLowerCase() === query) nameMatch = coin;
-    if (!rankMatch && String(coin.market_cap_rank) === query) rankMatch = coin;
-  }
-  return nameMatch || rankMatch;
+  return inflightMarkets.get(key);
 }
 
 
@@ -2955,7 +1025,7 @@ async function getAllTimeHigh(coinInput, channel, interaction) {
       { name: 'Rank', value: coin.market_cap_rank ? `#${coin.market_cap_rank}` : 'unranked', inline: true }
     )
     .setColor(downFromAth != null && downFromAth > -25 ? '#2ee08a' : '#ff5a76')
-    .setFooter({ text: 'Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' });
+    .setDescription(quoteAge(coin)).setFooter({ text: 'CoinGecko · id:' + coin.id });
 
   await reply({ embeds: [embed] });
 }
@@ -3001,7 +1071,7 @@ async function compareCoins(coin1Input, coin2Input, channel, interaction) {
 
   const embed = new EmbedBuilder()
     .setTitle(`${coinA.symbol.toUpperCase()} vs ${coinB.symbol.toUpperCase()}`)
-    .setDescription(projection)
+    .setDescription(projection + '\n' + coinA.name + ' · ' + quoteAge(coinA) + '\n' + coinB.name + ' · ' + quoteAge(coinB))
     .addFields(
       { name: `${coinA.name}`, value: statLine(coinA), inline: true },
       { name: `${coinB.name}`, value: statLine(coinB), inline: true }
@@ -3033,28 +1103,19 @@ async function getTrendingData() {
 }
 
 async function getTrendingCoins(channel, interaction) {
-  const reply = async (payload) => {
-    if (interaction) return interaction.editReply(payload);
-    if (channel) return channel.send(payload);
-  };
-
-  try {
+    const reply = payload => interaction ? interaction.editReply(payload) : channel.send(payload);
     const data = await getTrendingData();
-    if (!data) {
-      await reply('Sorry, CoinGecko trending data is unavailable right now. Please try again shortly.');
-      return;
-    }
+    if (!data) throw new Error('Trending data unavailable');
     const trending = (data.coins || []).slice(0, 10);
     if (trending.length === 0) {
-      await reply('CoinGecko returned no trending coins right now. Try again shortly.');
-      return;
+      throw new Error('Empty trending data');
     }
 
     let description = '';
     trending.forEach((entry, index) => {
       const item = entry.item || {};
-      const cached = cgArrayDict[(item.symbol || '').toUpperCase()];
-      const price = cached ? formatUsd(cached.current_price) : 'n/a';
+      const cached = findCachedCoinById(item.id);
+      const price = cached ? market.money(cached.current_price) + ' · ' + quoteAge(cached) : 'n/a';
       const change = cached && cached.price_change_percentage_24h != null
         ? `${cached.price_change_percentage_24h >= 0 ? '🟢 +' : '🔴 '}${cached.price_change_percentage_24h.toFixed(2)}%`
         : '';
@@ -3072,11 +1133,6 @@ async function getTrendingCoins(channel, interaction) {
       .setTimestamp();
 
     await reply({ embeds: [embed] });
-  }
-  catch (err) {
-    console.log(pc.red('Error fetching trending coins: ' + pc.cyan(err)));
-    await reply('Sorry, there was a problem fetching trending coins. Please try again shortly.');
-  }
 }
 
 
@@ -4061,6 +2117,7 @@ const ASK_MAX_QUESTION_CHARS = 300;
 function aiMarketDeps() {
   return {
     resolveCoin,
+    isFresh: coin => market.fresh(coin, cacheUpdatedAt, maxQuoteAge),
     marketCoins: () => cgArrayDictParsed,
     marketOverview: async () => {
       const [global, fearGreed] = await Promise.all([cgGlobal().catch(() => null), fetchFearGreed()]);
@@ -4330,7 +2387,7 @@ async function handleStockButton(interaction) {
   const symbol = stockHint.parseStockButtonId(interaction.customId);
   if (!symbol) return;
   await interaction.deferReply();
-  getStocks(symbol, makeResponder(interaction));
+  await getStocks(symbol, makeResponder(interaction));
 }
 
 /* --------------------------------------------
@@ -4500,6 +2557,12 @@ async function ensureSchedulesTable() {
 }
 
 async function createSchedule(interaction, command, channel, intervalKey, args) {
+  const zone = interaction.options.getString('timezone') || 'UTC';
+  const time = interaction.options.getString('at');
+  if (time && (intervalKey !== 'daily' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time))) return interaction.editReply('Use daily with a local time in HH:MM format.');
+  if (!time && interaction.options.getString('timezone')) return interaction.editReply('Include a local time with timezone.');
+  if (time && !(await dbPool.query('SELECT name FROM pg_timezone_names WHERE name=$1',[zone])).rows.length) return interaction.editReply('Use a timezone such as America/Chicago.');
+  if (args && args.length > 200) return interaction.editReply('Use at most 200 characters.');
   if (!SCHEDULABLE_COMMANDS[command]) {
     await interaction.editReply('That command cannot be scheduled.');
     return;
@@ -4524,39 +2587,48 @@ async function createSchedule(interaction, command, channel, intervalKey, args) 
     }
   }
 
-  if (!channel.isTextBased()) {
+  if (channel.guildId !== interaction.guildId || !channel.isTextBased()) {
     await interaction.editReply('Please choose a text channel.');
     return;
   }
 
   // Check up front that the bot can actually post there, rather than failing silently every cycle.
   const botPermissions = channel.permissionsFor(interaction.guild.members.me);
-  if (!botPermissions || !botPermissions.has(SCHEDULE_POST_PERMISSIONS)) {
-    await interaction.editReply(`I need permission to view ${channel}, send messages and embed links before I can post there.`);
+  if (!botPermissions || !botPermissions.has(SCHEDULE_POST_PERMISSIONS) ||
+      (command === 'hmap' && !botPermissions.has(PermissionFlagsBits.AttachFiles))) {
+    await interaction.editReply('I need View Channel, Send Messages, Embed Links and, for heatmaps, Attach Files.');
     return;
   }
 
-  const countResult = await dbPool.query('SELECT COUNT(*) FROM tsukibot.scheduled_posts WHERE guild_id = $1;', [interaction.guildId]);
-  if (Number(countResult.rows[0].count) >= MAX_SCHEDULES_PER_GUILD) {
-    await interaction.editReply(`This server already has ${MAX_SCHEDULES_PER_GUILD} scheduled posts, which is the maximum. Remove one with \`/schedule delete\` first.`);
-    return;
-  }
-
-  const inserted = await dbPool.query(
-    `INSERT INTO tsukibot.scheduled_posts (guild_id, channel_id, command, args, interval_minutes, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6) RETURNING job_id;`,
-    [interaction.guildId, channel.id, command, args || null, intervalMinutes, interaction.user.id]
-  );
-
-  await interaction.editReply(
-    `Scheduled **${SCHEDULABLE_COMMANDS[command]}**${args ? ` (\`${args}\`)` : ''} in ${channel}, every **${intervalKey}**.\n` +
-    `Job \`#${inserted.rows[0].job_id}\` — the first post goes out within a minute.`
-  );
+  if (command === 'cg') {
+    const chosen = [];
+    for (const input of priceInputs(args)) {
+      const matches = assets().matches(input);
+      if (!matches.length) return interaction.editReply('Unknown asset: ' + cleanQuery(input));
+      if (matches.length > 1) return interaction.editReply(ambiguity(matches));
+      chosen.push('id:' + matches[0].id);
+    }
+    args = chosen.join(' ');
+    if (!args || args.length > 200) return interaction.editReply('Choose a smaller, nonempty list of assets.');
+  } else args = null;
+  const inserted = await jobs.transaction(dbPool,'schedules:' + interaction.guildId, async db => {
+    const count = await db.query('SELECT count(*) FROM tsukibot.scheduled_posts WHERE guild_id=$1',[interaction.guildId]);
+    if (Number(count.rows[0].count) >= MAX_SCHEDULES_PER_GUILD) return null;
+    return db.query(`INSERT INTO tsukibot.scheduled_posts
+      (guild_id,channel_id,command,args,interval_minutes,created_by,zone,local_time,next_due)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $8::time IS NULL THEN date_trunc('minute', NOW())
+        ELSE (((NOW() AT TIME ZONE $7)::date +
+          CASE WHEN (NOW() AT TIME ZONE $7)::time >= $8 THEN 1 ELSE 0 END + $8::time) AT TIME ZONE $7) END)
+      RETURNING job_id,next_due`,[interaction.guildId,channel.id,command,args,intervalMinutes,interaction.user.id,zone,time]);
+  });
+  if (!inserted) return interaction.editReply('This server has reached the schedule limit.');
+  const job = inserted.rows[0];
+  return interaction.editReply(`Scheduled #${job.job_id} · ${SCHEDULABLE_COMMANDS[command]} in ${channel} · ${intervalKey} · first post ${relativeTime(+job.next_due)}. Use /schedule preview to check the content.`);
 }
 
 async function listSchedules(interaction) {
   const result = await dbPool.query(
-    'SELECT job_id, channel_id, command, args, interval_minutes, last_run FROM tsukibot.scheduled_posts WHERE guild_id = $1 ORDER BY job_id;',
+    'SELECT * FROM tsukibot.scheduled_posts WHERE guild_id = $1 ORDER BY job_id;',
     [interaction.guildId]
   );
 
@@ -4573,7 +2645,7 @@ async function listSchedules(interaction) {
     const lastRun = row.last_run ? `<t:${Math.floor(new Date(row.last_run).getTime() / 1000)}:R>` : 'never';
     description += `\`#${row.job_id}\` **${SCHEDULABLE_COMMANDS[row.command] || row.command}**` +
       `${row.args ? ` (\`${row.args}\`)` : ''} in <#${row.channel_id}>\n` +
-      ` every ${intervalName(row.interval_minutes)} · last posted ${lastRun}\n`;
+      ` every ${intervalName(row.interval_minutes)} · last posted ${lastRun} · ${row.paused ? 'paused' : 'next ' + relativeTime(+row.next_due)}\n`;
   }
 
   const embed = new EmbedBuilder()
@@ -4587,10 +2659,10 @@ async function listSchedules(interaction) {
 
 async function deleteSchedule(interaction, jobId) {
   // Scoped to this guild so an admin can never delete another server's schedule by guessing an id.
-  const result = await dbPool.query(
-    'DELETE FROM tsukibot.scheduled_posts WHERE job_id = $1 AND guild_id = $2 RETURNING command;',
-    [jobId, interaction.guildId]
-  );
+  const result = await dbPool.query(`WITH removed AS (
+    DELETE FROM tsukibot.scheduled_posts WHERE job_id=$1 AND guild_id=$2 RETURNING command,job_id
+  ), clean AS (DELETE FROM tsukibot.deliveries WHERE job_id IN (SELECT job_id FROM removed))
+  SELECT command FROM removed`, [jobId, interaction.guildId]);
 
   if (result.rows.length === 0) {
     await interaction.editReply(`No scheduled post \`#${jobId}\` found in this server. Use \`/schedule list\` to see them.`);
@@ -4600,25 +2672,42 @@ async function deleteSchedule(interaction, jobId) {
 }
 
 // Replays one stored job into its channel using the same functions the slash commands call.
-async function runScheduledPost(post) {
-  const channel = await client.channels.fetch(post.channel_id);
-  if (!channel || !channel.isTextBased()) {
-    throw new Error(`channel ${post.channel_id} is not a text channel`);
-  }
+async function manageSchedule(interaction, sub, id) {
+  const params = [id,interaction.guildId];
+  const { rows } = await dbPool.query('SELECT * FROM tsukibot.scheduled_posts WHERE job_id=$1 AND guild_id=$2',params);
+  if (!rows.length) return interaction.editReply('Schedule not found.');
+  if (sub === 'preview') return runScheduledPost(rows[0],makeResponder(interaction));
+  await jobs.transaction(dbPool,'schedule:' + id,async db => {
+    await db.query('UPDATE tsukibot.scheduled_posts SET paused=$3 WHERE job_id=$1 AND guild_id=$2',[...params,sub === 'pause']);
+    if (sub === 'resume') await db.query(`UPDATE tsukibot.deliveries SET state='pending',retry_at=NOW(),attempts=0
+      WHERE job_id=$1 AND state='failed'`,[id]);
+  });
+  return interaction.editReply(sub === 'pause' ? 'Paused. Any in-flight post may still finish.' : 'Resumed.');
+}
 
-  // Most of the command functions below send to the channel and handle their own send errors, so a
-  // revoked permission would otherwise fail silently and re-fail every cycle forever. Checking here
-  // turns that into a thrown error the caller can act on, and the codes below retire the job.
-  const botPermissions = channel.guild ? channel.permissionsFor(channel.guild.members.me) : null;
-  if (botPermissions && !botPermissions.has(SCHEDULE_POST_PERMISSIONS)) {
-    const err = new Error(`missing view, send or embed permission in channel ${post.channel_id}`);
-    err.code = 50013; // Discord's "Missing Permissions", so the caller retires this job
-    throw err;
+async function runScheduledPost(post, preview, deliveryId) {
+  const target = preview || await client.channels.fetch(post.channel_id);
+  if (!preview) {
+    if (!target?.isTextBased() || target.guildId !== post.guild_id) throw Object.assign(new Error('Channel unavailable'),{ code: 10003 });
+    const botPermissions = target.permissionsFor(target.guild.members.me);
+    if (!botPermissions || !botPermissions.has(SCHEDULE_POST_PERMISSIONS) ||
+        (post.command === 'hmap' && !botPermissions.has(PermissionFlagsBits.AttachFiles))) {
+      throw Object.assign(new Error('Missing channel permissions'), { code: 50013 });
+    }
   }
-
+  let part = 0;
+  const channel = {
+    guild: target.guild,
+    send(payload) {
+      if (preview) return target.send(payload);
+      const message = typeof payload === 'string' ? { content:payload } : payload;
+      return target.send({ ...message, nonce: 'p' + deliveryId + '-' + (++part), enforceNonce:true });
+    },
+    fail: msg => { throw new Error(msg); }
+  };
   switch (post.command) {
     case 'hmap':
-      await channel.send({ files: [{ attachment: 'chartscreens/generated-charts/hmap.png', name: 'hmap.png' }] });
+      await channel.send(heatmapFile());
       break;
     case 'fg':
       await getFearGreedIndex(channel, client.user, null);
@@ -4633,7 +2722,7 @@ async function runScheduledPost(post) {
       await getPriceCG(getTop10Symbols(), channel, 'p');
       break;
     case 'cg':
-      await getPriceCG((post.args || '').split(' ').filter(v => v !== ''), channel, '-', 'd');
+      await getPriceCG((post.args || '').split(' ').filter(v => v !== ''), channel, '-');
       break;
     case 'brief': {
       if (!getAnthropicClient()) throw new Error('AI briefs are not configured (no Anthropic key)');
@@ -4647,274 +2736,19 @@ async function runScheduledPost(post) {
   }
 }
 
-// Discord codes meaning a job's channel is gone or unreachable for good: Unknown Channel, Missing
-// Access, Missing Permissions. A job that hits one is deleted, and its telemetry error kind carries
-// SCHEDULE_RETIRED_SUFFIX so owner reports can tell it was already dealt with.
-const SCHEDULE_RETIRE_CODES = new Set([10003, 50001, 50013]);
-const SCHEDULE_RETIRED_SUFFIX = '(job removed)';
-
 async function runDueScheduledPosts() {
-  // Claim due jobs by stamping last_run in the same statement that selects them, so a slow post
-  // can never be picked up twice by the next tick.
-  //
-  // Timestamps are anchored to whole-minute boundaries and advanced by whole interval multiples
-  // from their scheduled baseline, with a 30s jitter buffer. Stamping NOW() directly would record
-  // sub-minute seconds/milliseconds; because node-schedule wakes on :00, that forced every check
-  // to miss the top-of-minute tick and slip by +1 minute each run, compounding into monotonic drift.
-  const due = await dbPool.query(`
-    UPDATE tsukibot.scheduled_posts
-    SET last_run = CASE
-      WHEN last_run IS NULL THEN date_trunc('minute', NOW())
-      ELSE date_trunc('minute', last_run) + (interval_minutes * INTERVAL '1 minute') *
-           GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (NOW() - date_trunc('minute', last_run) + INTERVAL '30 seconds')) / (interval_minutes * 60)))::integer
-    END
-    WHERE job_id IN (
-      SELECT job_id FROM tsukibot.scheduled_posts
-      WHERE last_run IS NULL
-         OR date_trunc('minute', last_run) + (interval_minutes * INTERVAL '1 minute') - INTERVAL '30 seconds' <= NOW()
-    )
-    RETURNING *;
-  `);
-
-  for (const post of due.rows) {
-    const startedAt = Date.now();
-    try {
-      await runScheduledPost(post);
-      console.log(pc.green(`Posted scheduled job #${post.job_id} (${post.command}) to channel ${post.channel_id}.`));
-      telemetry.recordSystemEvent('scheduled-post', {
-        userId: String(post.created_by || 'system'),
-        guildId: post.guild_id,
-        channelId: post.channel_id,
-        subcommand: post.command,
-        params: { job_id: String(post.job_id), interval_minutes: post.interval_minutes },
-        coins: telemetry.extractCoins('cg', { coins: post.args || '' }),
-        durationMs: Date.now() - startedAt
-      });
-    }
-    catch (err) {
-      console.log(pc.yellow(`Scheduled job #${post.job_id} failed: ${err.message}`));
-      // A channel the bot can no longer reach (deleted, kicked, permissions revoked) would fail
-      // forever, so the job is retired below. The error kind says so, so the daily error summary
-      // reports it as already handled instead of as a bug to chase.
-      const retire = SCHEDULE_RETIRE_CODES.has(err.code);
-      telemetry.recordSystemEvent('scheduled-post', {
-        userId: String(post.created_by || 'system'),
-        guildId: post.guild_id,
-        channelId: post.channel_id,
-        subcommand: post.command,
-        params: { job_id: String(post.job_id) },
-        outcome: 'error',
-        error: err,
-        errorKind: retire ? `${telemetry.classifyError(err)} ${SCHEDULE_RETIRED_SUFFIX}` : undefined,
-        durationMs: Date.now() - startedAt
-      });
-      if (retire) {
-        await dbPool.query('DELETE FROM tsukibot.scheduled_posts WHERE job_id = $1;', [post.job_id]);
-        console.log(pc.yellow(`Removed scheduled job #${post.job_id}: its channel is gone or unreadable.`));
-      }
-    }
-  }
+  await jobs.enqueuePosts(dbPool);
+  await jobs.deliver(dbPool,'post', (task,post) => runScheduledPost(post,null,task.delivery_id), telemetry.recordSystemEvent,
+    async post => (await client.users.fetch(post.created_by)).send(`Schedule #${post.job_id} paused after a delivery failure. Check permissions and use /schedule resume.`));
 }
 
-
-//------------------------------------------
-//------------------------------------------
-
-// This function handles users personal coin
-// lists. Setting, displaying, and editing
-// of lists is handled here.
-
-function getCoinArray(id, channel, message, coins = '', action = '', interaction) {
-
-  // don't let command run if cache is still updating for the first time
-  if (cacheUpdateRunning) {
-    if (interaction) {
-      interaction.reply(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      return;
-    }
-    else {
-      channel.send(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
-      console.log(pc.magentaBright('Attempted use of CG command prior to initialization. Notification sent to user.'));
-      return;
-    }
-  }
-
-  // delete .tbpa command after 5 min (optional)
-  // message.delete({ timeout: 300000 });
-
-  // look for the action (+/-) within the provided coins list
-  if (coins[0] == '+') {
-    action = coins.shift();
-  }
-  else if (coins[0] == '-') {
-    action = coins.shift();
-  }
-
-  // .tbpa call (display action)
-  if (coins === '') {
-    dbPool.query('SELECT * FROM tsukibot.profiles where id = $1;', [id], (err, res) => {
-      if (err) { console.log(pc.red(pc.bold((err + '------TBPA query select error')))); }
-      else {
-        //Check if current user array is empty or not and exit if it is
-        if (res.rows[0] && res.rows[0].coins.replace(/\s+/g, '') !== '{}' && res.rows[0].coins.replace(/\s+/g, '') !== '{,}') {
-          //Collect and store the string of coins
-          let inStr = res.rows[0].coins;
-          //Process coins string
-          inStr = inStr.replace(/\s+/g, ''); //remove spaces
-          try {
-            // console.log(chalk.green(
-            //   'tbpa called by ' + chalk.yellow(message.member.user.tag) + ' : ' +
-            //   chalk.blue.bold(inStr)
-            // ));
-          } catch {
-            // console.log(chalk.red.bold('Tbpa caller ' + chalk.yellow(message.author) + ' is null, could not get user tag. ' +
-            //   '(likely due to them being very new to server or lacking roles)'));
-          }
-          inStr = inStr.replace(/\{+/g, ''); //remove left bracket
-          inStr = inStr.replace(/\}+/g, ''); //remove right bracket
-          //Convert processed string to array of coins, then filter the array
-          const coins = inStr.split(',').filter(function (value) {
-            return !isNaN(value) || pairs_CG_arr.indexOf(value.toUpperCase()) > -1;
-          });
-          getPriceCG(coins, channel, action, 'd', true, interaction).catch(err => console.log(pc.red('Error in tbpa price call: ') + pc.cyan(err && err.message ? err.message : err)));
-        } else {
-          //console.log(chalk.green('Sent missing tbpa notice to ') + chalk.blue(message.member.user.tag));
-          if (interaction) {
-            interaction.reply('You don\'t have any coins in your list. Use `/tbpa-add <coin>` to add some!');
-          }
-          else {
-            channel.send('Looks like you don\'t currently have a saved list. Use `/tbpa-add <coin>` to add some!');
-          }
-        }
-      }
-    });
-
-
-    // .tb pa call (create new list or overwrite existing)
-  } else {
-
-    if (coins.length == 0) {
-      // help message for when no input is given to modification command
-      channel.send('**Here\'s how to set up or modify your tbpa:**\n' +
-        ':small_blue_diamond: To add coins to your list, use `/tbpa-add coins:<coins>`.' +
-        '\n          **Example:** `/tbpa-add coins: eth btc glm`\n' +
-        ':small_blue_diamond: To add or remove from an existing tbpa, simply put a + or - right after the "pa".' +
-        '\n          **Example:**  Add: `/tbpa-add coins: dot xlm fil`  Remove: `/tbpa-remove coins: dot eth`\n\n' +
-        ':notepad_spiral: You can set/modify one coin, or even multiple coins at a time (as seen above).' +
-        ' For any further questions, use `/help` to see the more detailed commands guide and examples.');
-      return;
-    }
-    // filter out any invalid cg coins and other input and notify user of them accordingly
-    const cleanedCoins = coins.filter(e => e && isAlphaNumeric(e) && pairs_CG_arr.includes(e.toUpperCase()) && !isAddress(e));
-    const invalidCoins = coins.filter(e => !e || !isAlphaNumeric(e) || !pairs_CG_arr.includes(e.toUpperCase()) || isAddress(e));
-    let invalidCoinsMessage = '';
-    if (invalidCoins.length > 0) {
-      invalidCoinsMessage = '\nNOTE: The following coins were invalid tickers or not found on CoinGecko and have been automatically excluded: `' + invalidCoins.toString() + '`';
-    }
-
-    if (action === '') {
-      coins = `{${cleanedCoins}}`;
-      dbPool.query(('INSERT INTO tsukibot.profiles(id, coins) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET coins = $2;'), [id, coins.toLowerCase()], (err) => {
-        if (err) { console.log(pc.red(pc.bold((err + '------TB PA query insert error')))); }
-        else { channel.send('Personal array set: `' + coins.toLowerCase() + '` for <@' + id + '>.' + invalidCoinsMessage); }
-      });
-
-      // edit existing tbpa list
-    } else {
-      const command = (action === '-') ? 'REMOVE' : 'ADD';
-      dbPool.query('SELECT * FROM tsukibot.profiles where id = $1;', [id], (err, res) => {
-        if (err) { console.log(pc.red(pc.bold(err + '------TB PA query select error'))); }
-        else {
-          let inStr = '';
-          if (res.rows[0]) {
-            console.log(pc.green('tbpa modification (' + pc.cyan(command) + ' started of raw array: ' + pc.cyan(res.rows[0].coins.replace(/\s+/g, ''))));
-            //Collect and store the string of coins
-            inStr = res.rows[0].coins + '';    //load the array
-            inStr = inStr.replace(/\s+/g, ''); //remove spaces
-            inStr = inStr.replace(/\{+/g, ''); //remove left bracket
-            inStr = inStr.replace(/\}+/g, ''); //remove right bracket
-          }
-          if (command === 'REMOVE') {
-            if (typeof inStr === 'undefined') {
-              if (interaction) {
-                interaction.reply('You don\'t have a saved list to remove from.');
-              }
-              else {
-                channel.send('There\'s nothing to remove! Your request has been ignored.');
-                //console.log(chalk.red.bold('Remove action aborted on null tbpa. Request was sent by: ' + chalk.yellow(message.author.username)));
-              }
-            }
-            else {
-              //String processing
-              coins = coins.toString().toLowerCase();
-              const coinsArray = coins.split(',');
-              const arrayLength = coinsArray.length;
-              for (let i = 0; i < arrayLength; i++) {
-                //Remove each coin that was marked for deletion
-                inStr = inStr.toLowerCase().replace(coinsArray[i], '');
-              }
-              //Cleanup
-              while (inStr.includes(',,')) { inStr = inStr.replace(',,', ','); } //remove excess commas  
-              inStr = '{' + inStr + '}';
-              inStr = inStr.replace('{,', '{'); //remove starting commas
-              inStr = inStr.replace(',}', '}'); //remove ending commas
-              inStr = inStr.replace('{,}', '{}'); //remove lingering commas
-              inStr = inStr.replace(/\{+/g, ''); //remove left bracket
-              inStr = inStr.replace(/\}+/g, ''); //remove right bracket
-              dbPool.query(('INSERT INTO tsukibot.profiles(id, coins) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET coins = $2;'), [id, '{' + inStr + '}'], (err) => {
-                if (err) { console.log(pc.red(pc.bold(err + '------TB PA remove insert query error'))); }
-                else {
-                  if (interaction) {
-                    interaction.reply('Personal array modified successfully.');
-                  }
-                  else {
-                    channel.send('Personal array modified successfully.');
-                  }
-                }
-              });
-            }
-          }
-          if (command === 'ADD') {
-            coins = cleanedCoins;
-            //Check if user has an entry in the DB
-            if (typeof inStr === 'undefined') {
-              channel.send('You don\'t have a saved list yet. Create one with `/tbpa-add coins: btc eth xrp`');
-              //console.log(chalk.red.bold('TBPA add action aborted on null tbpa. The user does not have a DB entry yet! Request was sent by: ' + chalk.yellow(message.author.username)));
-            } else {
-              //String processing
-              while (inStr.includes(',,')) { inStr = inStr.replace(',,', ','); } //remove excess commas
-              inStr = inStr + ',' + coins.toString().toLowerCase(); //add selected coins
-              inStr = '{' + inStr + '}';
-              inStr = inStr.replace('{,', '{'); //remove starting comma
-              inStr = inStr.replace(/\{+/g, ''); //remove left bracket
-              inStr = inStr.replace(/\}+/g, ''); //remove right bracket
-              dbPool.query(('INSERT INTO tsukibot.profiles(id, coins) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET coins = $2;'), [id, '{' + inStr + '}'], (err) => {
-                if (err) { console.log(pc.red(pc.bold(err + '------TB PA add insert query error'))); }
-                else {
-                  if (coins.length > 0) {
-                    if (interaction) {
-                      interaction.reply('Personal array modified. Added: `' + cleanedCoins.toString() + '`' + invalidCoinsMessage);
-                    }
-                    else {
-                      channel.send('Personal array modified. Added: `' + cleanedCoins.toString() + '`' + invalidCoinsMessage);
-                    }
-                  }
-                  else {
-                    if (interaction) {
-                      interaction.reply('Your provided coin(s) were invalid or not found listed on CoinGecko. Your request has been aborted.\nMake sure your coins are valid CoinGecko-listed coins!');
-                    }
-                    else {
-                      channel.send('Your provided coin(s) were invalid or not found listed on CoinGecko. Your request has been aborted.\nMake sure your coins are valid CoinGecko-listed coins!');
-                    }
-                  }
-                }
-              });
-            }
-          }
-        }
-      });
-    }
-  }
+async function handleWatchlist(interaction, action, inputs) {
+  if (inputs.length > 100 || inputs.some(x => x.length > 100)) return interaction.editReply('Use up to 100 tickers or IDs.');
+  const result = await personal.watchlist(dbPool,interaction.user.id,action,inputs,assets().matches);
+  if (action !== 'show') return sendRows(makeResponder(interaction),'**Watchlist**',result.length ? result : ['Provide at least one asset.']);
+  if (!result.length) return interaction.editReply('Your watchlist is empty. Use /tbpa-add.');
+  const coins = result.map(r => r.coin_id.startsWith('legacy:') ? r.symbol : 'id:' + r.coin_id);
+  return getPriceCG(coins,null,'-',interaction);
 }
 
 
@@ -4928,7 +2762,7 @@ function getCoinArray(id, channel, message, coins = '', action = '', interaction
 // -------------------------------------------
 
 // Create a client and set client parameters
-const client = new Client({ intents: [GatewayIntentBits.Guilds], shards: 'auto' });
+const client = new Client({ intents: [GatewayIntentBits.Guilds], shards: 'auto', allowedMentions: { parse: [] } });
 const clientShardHelper = new ShardClientUtil(client);
 
 // Wait for the client to be ready, then load up.
@@ -5038,8 +2872,7 @@ client.once('clientReady', async () => {
     console.log(pc.yellow('Chart images are unavailable, /usage falls back to text charts: ' + pc.cyan(telemetryCharts.unavailableReason())));
   }
 
-  // The bot reporting to the owner unprompted: a weekly digest and a watchdog. Neither runs in dev
-  // mode, like every other scheduled job, so a development instance never DMs anyone.
+  // Scheduled reports are disabled in development.
   usageInsights = createInsights({
     reports: telemetryReports,
     telemetry,
@@ -5075,14 +2908,9 @@ client.once('clientReady', async () => {
   }
 
   // Load CG cache from file first for instant availability
-  const cacheLoaded = loadCGCacheFromFile();
-
-  // Raise the startup gate before kicking off the first pass, not after. getCGData suspends at its
-  // first await, so setting this afterwards left a window where commands saw the gate down.
-  if (!cacheLoaded) {
-    cacheUpdateRunning = true;
-  }
-  else {
+  const cacheLoaded = !devMode && loadCGCacheFromFile();
+  cacheUpdateRunning = !cacheLoaded;
+  if (cacheLoaded) {
     console.log(pc.cyan('Starting background CoinGecko cache update...'));
   }
 
@@ -5108,10 +2936,37 @@ client.once('clientReady', async () => {
   getCoin360Heatmap().catch(logStartupFailure('getCoin360Heatmap'));
 });
 
-// Links the caller to the full command guide
-function postHelp(interaction) {
-  const link = 'https://github.com/EthyMoney/TsukiBot/blob/master/common/commands.md';
-  return interaction.reply('Hi there! Here\'s a link to the fancy help document that lists every command and how to use them: \n' + link);
+async function postHelp(interaction) {
+  const topic = interaction.options.getString('topic')?.toLowerCase().replace(/^\//,'');
+  const all = require('./deploy-commands').commands;
+  const found = all.find(c => c.name === topic && (topic !== 'usage' || isBotAdmin(interaction.user.id)));
+  const examples = { alert: 'add coin:id:bitcoin price:120000', portfolio: 'set coin:id:ethereum amount:2 cost:2000',
+    cg:'coins:btc eth',c:'query:ethusd 4h',convert:'amount:1 from:btc to:usd',watchlist:'',tag:'create name:docs link:https://discord.com' };
+  const aiAvailable = Boolean(getAnthropicClient() && dbReady);
+  const provider = {
+    stocks: keys.finnhub, gas: keys.etherscan, eth: keys.etherscan, ls: keys.coinalyze,
+    c: cluster, hmap: fs.existsSync('chartscreens/generated-charts/hmap.png'), cmc: cmcUpdatedAt,
+    brief: aiAvailable, why: aiAvailable, ask: aiAvailable, translate: aiAvailable,
+    portfolio: dbReady, alert: dbReady, watchlist: dbReady, tbpa: dbReady, 'tbpa-add': dbReady,
+    'tbpa-remove': dbReady, schedule: dbReady && interaction.guildId, tag: dbReady && interaction.guildId
+  };
+  const unavailable = name => Object.hasOwn(provider, name) && !provider[name];
+  const guidance = [
+    'Alerts, portfolios, watchlists, schedule controls, /privacy and /usage are private. Use /c private:true for private charts.',
+    devMode ? 'Development uses simulated BTC and ETH prices.' : 'CoinGecko prices normally refresh every 30 minutes.',
+    'AI commands send text or charts to Anthropic.',
+    aiSettings.coinSuggestions ? 'Public coin suggestions can also use Anthropic.' : '',
+    keys.support || ''
+  ].filter(Boolean).join(' ');
+  const lines = found ? [
+    '**/' + topic + '** · ' + found.description + (unavailable(topic) ? ' (currently unavailable)' : ''),
+    ...(found.options || []).map(o => o.name + ' — ' + o.description),
+    examples[topic] ? 'Example · /' + topic + ' ' + examples[topic] : '',
+    guidance
+  ] : ['Choose a topic with /help topic or try /cg coins:btc eth.',
+    all.filter(c => c.name !== 'usage' || isBotAdmin(interaction.user.id)).map(c =>
+      '/' + c.name + (unavailable(c.name) ? ' (offline)' : '')).join(' · '), guidance];
+  return sendRows(makeResponder(interaction),'**' + (keys.brand || 'TsukiBot') + ' help**',lines);
 }
 
 // Runs the new-server join procedure when the bot is added to a guild
@@ -5137,29 +2992,7 @@ client.on('guildDelete', guild => {
   The first message is sent via reply/editReply, and any additional messages
   are sent via followUp, so multi-message commands work correctly.
 */
-function makeResponder(interaction) {
-  let firstResponseSent = false;
-  return {
-    // expose the guild for legacy functions that read channel.guild.name
-    guild: interaction.guild,
-    // and the interaction, so a legacy function can attribute what it records to the user
-    interaction,
-    send: async (payload) => {
-      try {
-        if (!firstResponseSent) {
-          firstResponseSent = true;
-          if (interaction.deferred || interaction.replied) {
-            return await interaction.editReply(payload);
-          }
-          return await interaction.reply(payload);
-        }
-        return await interaction.followUp(payload);
-      } catch (err) {
-        console.log(pc.red('Error sending interaction response: ' + pc.cyan(err)));
-      }
-    }
-  };
-}
+const { dispatch, makeResponder } = require('./src/dispatcher');
 
 /*
   Ticker autocomplete.
@@ -5205,24 +3038,24 @@ function getCoinSuggestions(rawInput) {
      Whatever the user picks is resolved later by resolveCoin, which pays for one live lookup only
      if the coin really is outside the cache. */
   if (results.length < 25 && input !== '') {
-    const seen = new Set(results.map(coin => coin.symbol.toLowerCase()));
+    const seen = new Set(results.map(coin => coin.id));
     for (const coin of cgCoinList) {
       if (!coin || !coin.symbol) continue;
       const symbol = coin.symbol.toLowerCase();
-      if (seen.has(symbol)) continue;
+      if (seen.has(coin.id)) continue;
       if (symbol.startsWith(input) || (coin.name || '').toLowerCase().includes(input)) {
-        seen.add(symbol);
+        seen.add(coin.id);
         results.push(coin);
         if (results.length >= 25) break;
       }
     }
   }
 
-  return results
+  return results.filter(coin => coin.id && coin.id.length <= 97)
     .slice(0, 25)
     .map(coin => ({
-      name: `${coin.symbol.toUpperCase()} — ${coin.name}${coin.market_cap_rank ? ` (#${coin.market_cap_rank})` : ''}`.slice(0, 100),
-      value: coin.symbol.toLowerCase().slice(0, 100)
+      name: `${coin.symbol.toUpperCase()} — ${coin.name} · ${coin.id}`.slice(0,100),
+      value: 'id:' + coin.id
     }));
 }
 
@@ -5242,7 +3075,19 @@ async function handleAutocomplete(interaction) {
       return;
     }
 
+    if (interaction.commandName === 'help') {
+      return await interaction.respond(registeredCommandNames.filter(n => (n !== 'usage' || isBotAdmin(interaction.user.id))
+        && n.includes(focused.value.toLowerCase())).slice(0,25).map(name => ({name,value:name})));
+    }
+    if (interaction.commandName === 'portfolio' && interaction.options.getSubcommand() === 'remove') {
+      const { rows } = await dbPool.query('SELECT coin_id,symbol,coin_name FROM tsukibot.holdings WHERE user_id=$1',[interaction.user.id]);
+      return await interaction.respond(rows.filter(r => (r.coin_name+' '+r.symbol).toLowerCase().includes(focused.value.toLowerCase()) && r.coin_id.length <= 97)
+        .slice(0,25).map(r => ({name:(r.coin_name + ' · ' + r.coin_id).slice(0,100),value:'id:'+r.coin_id})));
+    }
     let suggestions = getCoinSuggestions(focused.value);
+    if (interaction.commandName === 'funding') suggestions = suggestions.map(s => ({
+      name:s.name,value:s.name.split(' — ')[0].toLowerCase()
+    }));
 
     // /convert accepts fiat on either side, so offer matching currencies alongside the coins.
     if (interaction.commandName === 'convert') {
@@ -5250,7 +3095,7 @@ async function handleAutocomplete(interaction) {
       const fiatMatches = Object.keys(forexRates)
         .filter(code => code.startsWith(input))
         .slice(0, 5)
-        .map(code => ({ name: `${code} — fiat currency`, value: code.toLowerCase() }));
+        .map(code => ({ name: `${code} — fiat currency`, value: 'fiat:' + code.toLowerCase() }));
       suggestions = [...fiatMatches, ...suggestions].slice(0, 25);
     }
 
@@ -5292,7 +3137,7 @@ async function chartCandleStats(pairToken, interval, wide) {
   if (!interval.timeframe) return null;
   try {
     const symbol = chartAi.findMarketSymbol(await clientBinance.loadMarkets(), pairToken);
-    if (!symbol) return null;
+    if (!symbol || symbol.replace('/', '').toLowerCase() !== pairToken.toLowerCase()) return null;
     const ohlcv = await clientBinance.fetchOHLCV(symbol, interval.timeframe, undefined, chartAi.CANDLES_TO_FETCH);
     const text = chartAi.summarizeCandles(ohlcv, {
       symbol,
@@ -5394,33 +3239,37 @@ async function handleChartButton(interaction) {
   // so the timeframe swap happens on the original post instead of spawning a new one.
   await interaction.deferUpdate();
 
-  if (chartTagID > 25) chartTagID = 1;
-  const newQuery = swapChartInterval(baseQuery, timeframe);
-  cluster.queue({
-    message: '',
-    interaction: interaction,
-    args: ('.tbc ' + newQuery).split(' ').filter(v => v !== ''),
-    originalQuery: baseQuery,
-    activeInterval: timeframe,
-    chartMessage: '',
-    attempt: 1,
-    chartID: ++chartTagID
-  });
+  await renderChart(interaction, baseQuery, timeframe);
 }
 
-// Renders a command's options for the log line.
-//
-// Subcommands and subcommand groups carry nested options rather than a value of their own, so
-// reading .value on them printed "show: undefined". Recursing gives "show" and "set coin: eth".
-function describeCommandOptions(options) {
-  return (options || []).map(option => {
-    if (option.type === ApplicationCommandOptionType.Subcommand ||
-      option.type === ApplicationCommandOptionType.SubcommandGroup) {
-      const nested = describeCommandOptions(option.options);
-      return nested ? `${option.name} ${nested}` : option.name;
-    }
-    return `${option.name}: ${option.value}`;
-  }).filter(Boolean).join(', ');
+const renders = new Map();
+function renderBusy() {
+  return renders.size >= 12 || (cluster?.jobQueue?.size?.() || 0) >= 12;
+}
+
+async function renderChart(interaction, baseQuery, activeInterval) {
+  const key = interaction.message?.id || interaction.id;
+  const previous = renders.get(key);
+  if (!previous && (renderBusy() || [...renders.values()].some(r => r.actor === interaction.user.id))) {
+    if (!interaction.message) return interaction.editReply('Chart queue busy. Try again shortly.');
+    return interaction.followUp({ content: 'Chart queue busy. Try again shortly.', flags: MessageFlags.Ephemeral });
+  }
+  const state = { actor: interaction.user.id };
+  renders.set(key, state);
+  const start = Date.now();
+  state.done = (async () => {
+    // Collapse rapid clicks while one render for this message is still running.
+    if (previous) await previous.done.catch(() => {});
+    if (renders.get(key) !== state) return;
+    if (Date.now() - start > 90000) throw new Error('Chart expired in queue');
+    const query = activeInterval ? swapChartInterval(baseQuery, activeInterval) : baseQuery;
+    const data = { originalQuery: baseQuery, activeInterval, args: ['.tbc', ...query.trim().split(/\s+/)],
+      chartID: ++chartTagID, requestedAt: start,
+      interaction: { editReply: payload => renders.get(key) === state ? interaction.editReply(payload) : Promise.resolve() } };
+    await cluster.execute(data);
+  })();
+  try { await state.done; }
+  finally { if (renders.get(key) === state) renders.delete(key); }
 }
 
 // This is triggered for every interaction that the bot receives
@@ -5499,27 +3348,26 @@ async function handleUsageCommand(interaction) {
     }
 
     case 'prune': {
-      const keepDays = interaction.options.getInteger('keep_days');
-      if (interaction.options.getBoolean('confirm')) {
-        // The old two-step flow still works for anyone used to it.
-        const deleted = await telemetryReports.pruneOlderThan(keepDays);
-        console.log(pc.yellow(`Telemetry pruned: ${deleted} events older than ${keepDays} days deleted by ${interaction.user.username}`));
-        await interaction.editReply({ content: `Deleted **${deleted}** events older than ${keepDays} days.` });
-        break;
-      }
-      // Preview with a confirm button: the number on the button is the number that was counted,
-      // so what gets confirmed is what was seen rather than a cutoff re-evaluated later.
-      const count = await telemetryReports.countOlderThan(keepDays);
-      if (count === 0) {
-        await interaction.editReply({ content: `Nothing to prune: there are no events older than **${keepDays} days**.` });
-        break;
-      }
-      await interaction.editReply({
-        content: `This would permanently delete **${count.toLocaleString('en-US')}** events older than **${keepDays} days**. ` +
-          'There is no undo.',
-        components: telemetryComponents.buildPruneComponents(keepDays, count)
-      });
-      break;
+      const days = interaction.options.getInteger('keep_days');
+      const snapshot = await telemetryReports.prunePreview(days);
+      if (!snapshot.count) return interaction.editReply('Nothing to prune.');
+      return interaction.editReply(personal.confirmation(interaction.user.id, 'Delete ' + snapshot.count + ' events',
+        `Permanently delete ${snapshot.count} events before ${snapshot.cutoff}?`, async click => {
+          if (!isDataAdmin(click.user.id)) return 'Permission denied.';
+          const deleted = await telemetryReports.pruneOlderThan(days,snapshot);
+          return deleted ? 'Deleted ' + deleted + ' events.' : 'Selection changed. Preview again.';
+        }));
+    }
+    case 'revoke':
+      usageDashboard.revokeTokens();
+      return interaction.editReply('All dashboard links and sessions revoked.');
+    case 'health': {
+      let backlog;
+      try {
+        const result = await dbPool.query("SELECT COUNT(*) AS pending FROM tsukibot.deliveries WHERE state='pending'");
+        backlog = result.rows[0].pending;
+      } catch { backlog = 'database unavailable'; }
+      return interaction.editReply(`Gateway: ${client.isReady()} · database: ${dbReady} · renderer: ${!!cluster}\nMarket cache: ${relativeTime(cacheUpdatedAt)} · last job scan: ${relativeTime(lastJobScan)} · owner DM: ${relativeTime(lastOwnerDM)} · telemetry flush: ${relativeTime(telemetry.getWriterStats().lastFlushAt)} · pending deliveries: ${backlog}`);
     }
 
     case 'dashboard': {
@@ -5670,16 +3518,8 @@ async function handleUsageComponent(interaction) {
       return true;
     }
 
-    case 'prune': {
-      await interaction.deferUpdate();
-      const deleted = await telemetryReports.pruneOlderThan(parsed.keepDays);
-      console.log(pc.yellow(`Telemetry pruned: ${deleted} events older than ${parsed.keepDays} days deleted by ${interaction.user.username}`));
-      await interaction.editReply({
-        content: `Deleted **${deleted.toLocaleString('en-US')}** events older than ${parsed.keepDays} days.`,
-        components: telemetryComponents.buildPruneResolvedComponents('Deleted')
-      });
-      return true;
-    }
+    case 'prune':
+      return interaction.reply({ content: 'Preview expired. Use /usage prune again.', flags: MessageFlags.Ephemeral });
 
     case 'prune-cancel':
       await interaction.update({
@@ -5700,19 +3540,20 @@ async function handleUsageComponent(interaction) {
  */
 async function sendUsageReport(payload) {
   const recipients = usageConfig.recipients.length > 0 ? usageConfig.recipients : [...applicationOwnerIds];
-  if (recipients.length === 0) {
-    console.log(pc.yellow('Usage report not sent: no recipient is configured and the application owner is not resolved yet.'));
-    return;
-  }
-  for (const id of recipients) {
-    try {
-      const user = await client.users.fetch(id);
-      await user.send(payload);
+  const results = await Promise.allSettled(recipients.map(async id => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await (await client.users.fetch(id)).send(payload);
+        lastOwnerDM = Date.now();
+        return id;
+      } catch (err) {
+        if (attempt >= 2 || err.code === 50007) throw err;
+        await sleep(1000 * 2 ** attempt);
+      }
     }
-    catch (err) {
-      console.log(pc.yellow(`Could not DM the usage report to ${id}: ` + pc.cyan(err && err.message ? err.message : err)));
-    }
-  }
+  }));
+  if (!results.some(r => r.status === 'fulfilled')) throw new Error('No owner report delivered');
+  return results;
 }
 
 client.on('interactionCreate', async interaction => {
@@ -5729,172 +3570,97 @@ client.on('interactionCreate', async interaction => {
   if (interaction.isButton() || interaction.isStringSelectMenu()) {
     const buttonStart = Date.now();
     try {
-      if (interaction.customId.startsWith('chart:')) await handleChartButton(interaction);
+      if (interaction.customId.startsWith('confirm:')) await personal.confirm(interaction);
+      else if (interaction.customId.startsWith('chart:')) await handleChartButton(interaction);
       else if (interaction.customId.startsWith(chartAi.EXPLAIN_PREFIX)) await handleChartExplain(interaction);
       else if (interaction.customId.startsWith('usage')) await handleUsageComponent(interaction);
       else if (interaction.customId.startsWith('stocks:')) await handleStockButton(interaction);
-      telemetry.recordButton(interaction, { durationMs: Date.now() - buttonStart });
+      telemetry.recordButton(interaction, { outcome: interaction.failure ? 'error' : 'ok', error:interaction.failure, durationMs: Date.now() - buttonStart });
     }
     catch (err) {
-      console.log(pc.red('Error handling component interaction: ' + pc.cyan(err)));
+      console.warn('Component failure:', err.code || err.name);
+      const method = interaction.replied || interaction.deferred ? 'followUp' : 'reply';
+      await interaction[method]({content:'Action failed. Please try again.',flags:MessageFlags.Ephemeral}).catch(() => {});
       telemetry.recordButton(interaction, { outcome: 'error', error: err, durationMs: Date.now() - buttonStart });
     }
     return;
   }
 
   if (!interaction.isChatInputCommand()) return; // only handle slash commands
+
   if (interaction.user.bot) return; // ignore bots
 
-  const command = interaction.commandName;
-  const opts = interaction.options;
-  const author = interaction.user;
-  const startedAt = Date.now();
-
-  const inputs = describeCommandOptions(opts.data);
-  console.log(pc.green('Slash command ') + pc.cyan('/' + command) + pc.green(' used by ') + pc.yellow(author.username) + (inputs ? pc.green(' with ') + pc.cyan(inputs) : ''));
-
-  try {
+  await dispatch(interaction, { dbReady, telemetry, handle: async ({command,opts,author,reply}) => {
     switch (command) {
-
-      // ---- TradingView charts ----
-      case 'c': {
-        await interaction.deferReply();
-        if (!cluster) {
-          await interaction.editReply('Sorry, chart rendering is unavailable right now. Please try again later.');
-          break;
-        }
-        if (chartTagID > 25) chartTagID = 1;
-        const query = (opts.getString('query') || '').toLowerCase();
-        const data = {
-          message: '',
-          interaction: interaction,
-          args: ('.tbc ' + query).split(' ').filter(v => v !== ''),
-          originalQuery: query,
-          chartMessage: '',
-          attempt: 1,
-          chartID: ++chartTagID
-        };
-        cluster.queue(data);
+      case 'c':
+        if (!cluster) await reply.fail('Chart renderer unavailable.');
+        else await renderChart(interaction, opts.getString('query').trim().toLowerCase());
         break;
-      }
-
-      // ---- CoinGecko prices ----
       case 'cg': {
-        const coins = opts.getString('coins').split(' ').filter(v => v !== '');
-        if (coins.length === 1 && isLikelyContractAddress(coins[0])) {
-          await interaction.deferReply();
-          await getPriceCGByContract(coins[0], interaction);
+        const coins = priceInputs(opts.getString('coins'));
+        if (opts.getString('network') && (coins.length !== 1 || !isLikelyContractAddress(coins[0]))) {
+          return interaction.editReply('The network option requires a single token contract address.');
         }
-        else {
-          getPriceCG(coins, null, '-', 'd', false, interaction).catch(err => console.log(pc.red('Error in /cg price call: ') + pc.cyan(err && err.message ? err.message : err)));
-        }
+        if (coins.length === 1 && !coins[0].startsWith('id:') && isLikelyContractAddress(coins[0])) {
+          await getPriceCGByContract(coins[0],interaction);
+        } else await getPriceCG(coins,null,'-',interaction);
         break;
       }
-
-      // ---- Exchange prices ----
       case 'price': {
-        await interaction.deferReply();
-        const exchange = opts.getString('exchange');
-        const coin = opts.getString('coin');
-        const vs = opts.getString('vs') || undefined;
-        const responder = makeResponder(interaction);
-        switch (exchange) {
-          case 'coinbase': getPriceCoinbase(responder, coin, vs); break;
-          case 'binance': getPriceBinance(coin, vs, responder); break;
-          case 'kraken': getPriceKraken(coin, vs, responder); break;
-          case 'bitfinex': getPriceBitfinex(author, coin, vs, responder); break;
-          case 'bitmex': getPriceMex(coin, vs, responder); break;
-          case 'poloniex': getPricePolo(coin, vs, responder); break;
-          default: await interaction.editReply('Unknown exchange selected.');
-        }
+        const venue = opts.getString('exchange');
+        const exchange = { coinbase: clientCoinbase, bitfinex: clientBitfinex, kraken: clientKraken,
+          binance: clientBinance, poloniex: clientPoloniex, bitmex }[venue];
+        try {
+          const result = await market.exchangeQuote(exchange,venue,opts.getString('coin'),opts.getString('vs'));
+          if (result) await reply.send(result);
+          else await reply.fail('Pair unavailable. Select another quote currency.');
+        } catch { await reply.fail('Could not quote this exact pair on ' + venue + '. Check the pair or try again.'); }
         break;
       }
-
-      // ---- CoinMarketCap prices ----
-      case 'cmc': {
-        await interaction.deferReply();
-        getPriceCMC(opts.getString('coins').split(' ').filter(v => v !== ''), makeResponder(interaction), '-', 'd');
-        break;
-      }
-
-      // ---- CryptoCompare prices ----
+      case 'cmc':
       case 'cc': {
-        await interaction.deferReply();
-        getPriceCC(opts.getString('coins').split(' ').filter(v => v !== ''), makeResponder(interaction), 'd');
+        const coins = opts.getString('coins').trim().split(/\s+/);
+        if (coins.length > 100 || coins.some(c => !/^[a-z0-9.-]{1,30}$/i.test(c))) await reply.fail('Use 1 to 100 space-separated tickers.');
+        else await (command === 'cmc' ? getPriceCMC : getPriceCC)(coins, reply);
         break;
       }
-
-      // ---- Stocks ----
-      case 'stocks': {
-        await interaction.deferReply();
-        getStocks(opts.getString('symbol'), makeResponder(interaction));
+      case 'stocks':
+        await getStocks(opts.getString('symbol'), reply);
         break;
-      }
-
-      // ---- Session stats ----
       case 'stats':
         await postSessionStats(null, interaction);
         break;
-
-      // ---- Help ----
       case 'help':
         await postHelp(interaction);
         break;
-
-      // ---- Fear/Greed index ----
       case 'fg':
-        getFearGreedIndex(null, author, interaction);
+        await getFearGreedIndex(reply);
         break;
-
-      // ---- Perpetual swap funding rates ----
       case 'funding':
-        await interaction.deferReply();
         await getFundingRates(opts.getString('coin') || 'BTC', null, interaction);
         break;
-
-      // ---- Binance longs/shorts ----
       case 'ls':
-        await interaction.deferReply();
-        getBinanceLongsShorts(null, author, interaction);
+        await getBinanceLongsShorts(null,author,interaction);
         break;
-
-      // ---- Ethereum gas ----
       case 'gas':
-        getEtherGas(null, author, interaction);
+        await getEtherGas(null,author,interaction);
         break;
-
-      // ---- Coin360 heatmap ----
       case 'hmap':
-        sendCoin360Heatmap(null, interaction);
+        await reply.send(heatmapFile());
         break;
-
-      // ---- Biggest movers ----
       case 'movers':
-        await interaction.deferReply();
-        getBiggestMovers(makeResponder(interaction), author);
+        await getBiggestMovers(reply,author);
         break;
-
-      // ---- All-time high/low ----
       case 'ath':
-        await interaction.deferReply();
-        await getAllTimeHigh(opts.getString('coin'), null, interaction);
+        await getAllTimeHigh(opts.getString('coin'),null,interaction);
         break;
-
-      // ---- Side-by-side coin comparison ----
       case 'compare':
-        await interaction.deferReply();
-        await compareCoins(opts.getString('coin1'), opts.getString('coin2'), null, interaction);
+        await compareCoins(opts.getString('coin1'),opts.getString('coin2'),null,interaction);
         break;
-
-      // ---- CoinGecko trending ----
       case 'trending':
-        await interaction.deferReply();
-        await getTrendingCoins(null, interaction);
+        await getTrendingCoins(null,interaction);
         break;
-
-      // ---- AI market brief ----
       case 'brief':
-        await interaction.deferReply();
         await getMarketBrief(interaction);
         break;
 
@@ -5915,10 +3681,13 @@ client.on('interactionCreate', async interaction => {
       // ---- Recurring scheduled posts ----
       case 'schedule': {
         if (!interaction.guildId) {
-          await interaction.reply({ content: 'Scheduled posts can only be set up inside a server.', flags: MessageFlags.Ephemeral });
+          await interaction.editReply('Scheduled posts require a server.');
           break;
         }
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+          await interaction.editReply('Manage Server is required.');
+          break;
+        }
         const scheduleSub = opts.getSubcommand();
         if (scheduleSub === 'create') {
           await createSchedule(
@@ -5932,14 +3701,13 @@ client.on('interactionCreate', async interaction => {
           await listSchedules(interaction);
         } else if (scheduleSub === 'delete') {
           await deleteSchedule(interaction, opts.getInteger('id'));
-        }
+        } else await manageSchedule(interaction,scheduleSub,opts.getInteger('id'));
         break;
       }
 
       // ---- Portfolio ----
       case 'portfolio': {
         // Holdings are private, so every response here is ephemeral.
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const portfolioSub = opts.getSubcommand();
         if (portfolioSub === 'set') {
           await setHolding(interaction, opts.getString('coin'), opts.getNumber('amount'));
@@ -5954,7 +3722,6 @@ client.on('interactionCreate', async interaction => {
       // ---- Price alerts ----
       case 'alert': {
         // Alerts are personal, so keep the whole exchange private to the user who ran it.
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const alertSub = opts.getSubcommand();
         if (alertSub === 'add') {
           await addPriceAlert(interaction, opts.getString('coin'), opts.getNumber('price'));
@@ -5968,34 +3735,14 @@ client.on('interactionCreate', async interaction => {
 
       // ---- Coin info/description ----
       case 'info':
-        await interaction.deferReply();
-        await getCoinDescription(opts.getString('coin').toUpperCase(), makeResponder(interaction), author, null).catch(err => {
-          console.log(pc.red('Error building coin info response: ' + pc.cyan(err)));
-          return interaction.editReply('Sorry, something went wrong looking up that coin. Please try again.').catch(() => {});
-        });
+        await getCoinDescription(opts.getString('coin'),reply);
         break;
-
-      // ---- Market cap ----
-      case 'mc': {
-        const mcCoin = opts.getString('coin');
-        if (!mcCoin) {
-          getMarketCap(null, interaction); // global market cap
-        } else {
-          // Deferred because the specific-coin path downloads the coin's logo to pick an embed
-          // color, which can easily outlast Discord's 3 second acknowledgement window.
-          await interaction.deferReply();
-          getMarketCapSpecific(mcCoin.toUpperCase(), interaction); // specific coin market cap
-        }
+      case 'mc':
+        await getMarketCap(opts.getString('coin'),interaction);
         break;
-      }
-
-      // ---- Conversion ----
       case 'convert':
-        await interaction.deferReply();
-        priceConversionTool(opts.getString('from'), opts.getString('to'), String(opts.getNumber('amount')), null, null, interaction);
+        await priceConversionTool(opts.getString('from'),opts.getString('to'),opts.getNumber('amount'),interaction);
         break;
-
-      // ---- Translation ----
       case 'translate': {
         const targetLanguage = ai.normalizeTargetLanguage(opts.getString('to'));
         if (!targetLanguage) {
@@ -6010,7 +3757,6 @@ client.on('interactionCreate', async interaction => {
 
       // ---- Etherscan address/tx/ENS lookup ----
       case 'eth': {
-        await interaction.deferReply();
         const responder = makeResponder(interaction);
         const queryEth = opts.getString('query').trim();
         // Dispatch on shape, not just length. This value is interpolated into outbound Etherscan
@@ -6031,66 +3777,45 @@ client.on('interactionCreate', async interaction => {
 
       // ---- Top 10 popular coins ----
       case 'pop': {
-        await interaction.deferReply();
-        getPriceCG(getTop10Symbols(), makeResponder(interaction), 'p').catch(err => console.log(pc.red('Error in top 10 price call: ') + pc.cyan(err && err.message ? err.message : err)));
+        await getPriceCG(getTop10Symbols(),reply,'p');
         break;
       }
-
-      // ---- Personal price array (tbpa) ----
+      case 'watchlist':
       case 'tbpa':
-        getCoinArray(author.id, null, null, '', null, interaction);
-        break;
-
       case 'tbpa-add':
-        getCoinArray(author.id, null, null, opts.getString('coins').split(' ').filter(v => v !== ''), 'ADD', interaction);
-        break;
-
       case 'tbpa-remove':
-        getCoinArray(author.id, null, null, opts.getString('coins').split(' ').filter(v => v !== ''), '-', interaction);
+        await handleWatchlist(interaction,command === 'tbpa-add' ? 'add' : command === 'tbpa-remove' ? 'remove' : 'show',
+          priceInputs(opts.getString('coins')));
         break;
-
-      // ---- Tags ----
-      case 'tag': {
-        const sub = opts.getSubcommand();
-        const responder = makeResponder(interaction);
-        const ts = interaction.createdTimestamp;
-        if (sub === 'view') {
-          tagsEngine(responder, author, ts, interaction.guild, 'tag', opts.getString('name'));
-        } else if (sub === 'create') {
-          tagsEngine(responder, author, ts, interaction.guild, 'createtag', opts.getString('name'), opts.getString('link'));
-        } else if (sub === 'delete') {
-          tagsEngine(responder, author, ts, interaction.guild, 'deletetag', opts.getString('name'), null, interaction.memberPermissions);
-        } else if (sub === 'list') {
-          tagsEngine(responder, author, ts, interaction.guild, 'taglist');
-        }
+      case 'tag':
+        await personal.tag(dbPool,interaction,Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)
+          || interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)));
         break;
-      }
-
-      // ---- Invite link ----
+      case 'privacy':
+        if (opts.getBoolean('erase')) {
+          await interaction.editReply(personal.confirmation(author.id,'Delete personal data',
+            'Remove watchlist, holdings, alerts, delivery history and stored usage? Server content and external logs are excluded.',
+            async () => { await telemetry.forget(author.id); return personal.erase(dbPool,author.id); }));
+        } else await interaction.editReply('Saved positions and alerts are private. Usage records contain IDs, commands and selected market tickers. AI commands send text or charts to Anthropic. Use /privacy erase:true to request deletion.');
+        break;
       case 'invite':
-        await interaction.reply('Hi there! You can add me to your server with the following link. Please keep the requested permissions checked to ensure' +
-          ' that I\'m able to work fully! \n<' + inviteLink + '>');
+        await interaction.editReply(`Invite this bot: <https://discord.com/oauth2/authorize?client_id=${client.user.id}&scope=bot%20applications.commands&permissions=52224>`);
         break;
 
       // ---- GitHub link ----
       case 'github':
-        await interaction.reply('Hi there! Here\'s a direct link to stalk my repo on GitHub: \nhttps://github.com/EthyMoney/TsukiBot');
+        await interaction.editReply(keys.repository || 'https://github.com/EthyMoney/TsukiBot');
         break;
 
       // ---- Donation addresses ----
       case 'donate':
-        await interaction.reply('ETH & ERC20: `0x169381506870283cbABC52034E4ECc123f3FAD02`\n' +
-          'BTC: `3NkBA4PFXZ1RgoBeJNAjeEpxDt9xfXiGg2`\n' +
-          'LTC: `MJVUeYbcsEptLvgvwyPrXT1ytCYyY9q9oi`\n' +
-          'ETC: `0xC4664CEB646494f0Fd6E2ddDCbF69e3Ee584219B`\n' +
-          'ZEC: `t1YwhAZYPHo2LSYg4329kQbSEooWQAJaDxT`\n\n' +
-          'Thank you so much for the support!  :beers:');
+        await interaction.editReply(keys.donations || 'Donations are not configured for this instance.');
         break;
 
       // ---- Avatar ----
       case 'avatar': {
         const targetUser = opts.getUser('user') || author;
-        await interaction.reply(targetUser.displayAvatarURL({ size: 1024 }));
+        await interaction.editReply(targetUser.displayAvatarURL({ size: 1024 }));
         break;
       }
 
@@ -6101,45 +3826,14 @@ client.on('interactionCreate', async interaction => {
 
       // ---- Discord ID ----
       case 'id':
-        await interaction.reply({ content: 'Your ID is `' + author.id + '`.', flags: MessageFlags.Ephemeral });
+        await interaction.editReply('Your ID is ' + author.id);
         break;
 
       default:
-        await interaction.reply({ content: 'Unknown command. Use `/help` to see all available commands.', flags: MessageFlags.Ephemeral });
+        await reply.fail('Unknown command. See /help.');
         break;
     }
-    telemetry.recordCommand(interaction, { durationMs: Date.now() - startedAt });
-  } catch (err) {
-    // 10062 "Unknown interaction" means Discord has already discarded this interaction — the bot
-    // was restarting, or took longer than the 3 second window to acknowledge it. There is nothing
-    // left to reply to, so attempting one only produces a second, more confusing error.
-    if (err && err.code === 10062) {
-      console.log(pc.yellow('Interaction for ') + pc.cyan('/' + command) +
-        pc.yellow(' expired before it could be acknowledged (bot restarting, or slow to respond). Nothing to reply to.'));
-      // Tracked separately from a real error: an expired interaction says the bot was too slow or
-      // restarting, which is an availability signal rather than a bug in the command.
-      telemetry.recordCommand(interaction, { outcome: 'expired', durationMs: Date.now() - startedAt });
-      return;
-    }
-
-    console.log(pc.red('Error handling slash command ') + pc.cyan('/' + command) + pc.red(': ') + pc.cyan(err));
-    telemetry.recordCommand(interaction, { outcome: 'error', error: err, durationMs: Date.now() - startedAt });
-    // Try to let the user know something went wrong, using whichever response method is still available
-    try {
-      if (interaction.deferred || interaction.replied) {
-        await interaction.followUp({ content: 'Sorry, something went wrong while processing that command. Please try again later.', flags: MessageFlags.Ephemeral });
-      } else {
-        await interaction.reply({ content: 'Sorry, something went wrong while processing that command. Please try again later.', flags: MessageFlags.Ephemeral });
-      }
-    } catch (innerErr) {
-      // Also unknown/expired: the user is already gone, so log quietly rather than as a second error.
-      if (innerErr && innerErr.code === 10062) {
-        console.log(pc.yellow('Could not notify the user: the interaction had already expired.'));
-      } else {
-        console.log(pc.red('Also failed to send error notification to user: ' + pc.cyan(innerErr)));
-      }
-    }
-  }
+  } });
 });
 
 
@@ -6248,11 +3942,10 @@ async function postSessionStats(message, interaction) {
     '⇒ Commands served all time: `' + numberWithCommas(throughput.total) + '`.\n'
     : '';
 
-  const messageHeader = ('Serving `' + users + '` users from `' + guilds + '` servers.\n' +
+  const messageHeader = ('Serving ' + users + ' memberships across ' + guilds + ' servers.\n' +
     '⇒ Current uptime: `' + Math.trunc(client.uptime / (3600000)) + 'hr`.\n' +
     throughputLines +
-    '⇒ Join the support server! (https://discord.gg/VWNUbR5)\n' +
-    '`⇒ ETH donations appreciated at: 0x169381506870283cbABC52034E4ECc123f3FAD02`');
+    (keys.support ? 'Support: ' + keys.support : 'Use /help for guidance.'));
 
   const embed = new EmbedBuilder()
     .addFields(
@@ -6263,7 +3956,7 @@ async function postSessionStats(message, interaction) {
     .setFooter({ text: 'The original cryptobot since 2017', iconURL: 'https://imgur.com/OG77bXa.png' });
 
   if (interaction) {
-    interaction.reply({ embeds: [embed] });
+    await interaction.editReply({ embeds: [embed] });
   } else {
     message.channel.send({ embeds: [embed] });
   }
@@ -6367,7 +4060,7 @@ async function chartsProcessingCluster() {
   // hundred MB, so a high concurrency ceiling mostly buys the chance to OOM Chrome mid-render.
   try {
     cluster = await Cluster.launch({
-      concurrency: Cluster.CONCURRENCY_PAGE,
+      concurrency: Cluster.CONCURRENCY_CONTEXT,
       maxConcurrency: 6,
       puppeteerOptions: puppeteerOpts,
       retryLimit: 3,
@@ -6401,34 +4094,11 @@ async function chartsProcessingCluster() {
   // Setting the charts task on the cluster
   await cluster.task(async ({ page, data: data }) => {
     const start = performance.now();
-    //Get all data from object
-    const message = data.message;
-    const args = data.args;
-    let chartMessage = data.chartMessage;
-    let attempt = data.attempt;
+    const args = [...data.args];
     const chartID = data.chartID;
-
     try {
-      let query = '';
-
-      if (data.interaction) {
-        query = args.slice(2);
-      }
-      else {
-        if (args.length < 2) {
-          message.reply('Insufficient amount of arguments provided. Check `/help` to see how to use the charts command.');
-          return;
-        }
-        query = args.slice(2);
-        if (attempt == 1) {
-          message.channel.send('Fetching ``' + message.content + '``')
-            .then(sendMessage => {
-              chartMessage = sendMessage;
-            });
-        } else {
-          chartMessage.edit('```TradingView Widget threw error' + `, re-attempting ${attempt} of 3` + '```' + 'Fetching ``' + message.content + '``');
-        }
-      }
+      if (data.requestedAt && Date.now() - data.requestedAt > 90000) throw new Error('Expired chart request');
+      const query = args.slice(2);
 
       // Load markets from a validation exchange to verify pairs and pick a sensible default exchange for the
       // TradingView chart. The chart image itself comes from TradingView, not this exchange's data. Binance is
@@ -6447,18 +4117,7 @@ async function chartsProcessingCluster() {
       const exchanges = ['binance', 'bitstamp', 'bitbay', 'bitfinex', 'bittrex', 'bybit', 'coinbase', 'ftx', 'gemini', 'hitbtc', 'kraken',
         'kucoin', 'okcoin', 'okex', 'poloniex'];
 
-      console.log(pc.blue(`(ID:${chartID})`) + ' user input');
-      console.log(args);
-
-      // Check for missing pair and replace it with usd for any coin found in the CG cache if only a ticker is provided
-      for (let i = 0; i < 500; i++) {
-        if (cgArrayDictParsed[i] && args.includes(cgArrayDictParsed[i].symbol)) {
-          console.log(pc.blue(`(ID:${chartID})`) + ' matched symbol to cache');
-          const pos = args.indexOf(cgArrayDictParsed[i].symbol);
-          args[pos] = cgArrayDictParsed[i].symbol + 'usd';
-          console.log(args);
-        }
-      }
+      if (cgArrayDictParsed.some(c => c.symbol === args[1])) args[1] += 'usd';
 
       // If the user explicitly named an exchange, prefix it so TradingView uses that exchange.
       // (TradingView resolves the symbol; the pixel-diff check below catches invalid pairs.)
@@ -6479,14 +4138,14 @@ async function chartsProcessingCluster() {
           if (unifiedPair === wantedPair || unifiedPair === wantedPair + 't') {
             args[1] = chartExchangeName + ':' + unifiedPair;
             console.log(pc.blue(`(ID:${chartID})`) + ` matched pair to ${chartExchangeName}`);
-            console.log(args);
             exchangeProvided = true;
             break;
           }
         }
       }
 
-      await page.goto(`http://localhost:${devMode ? 8086 : 8080}/${encodeURIComponent(args[1])}?query=${query}`, { timeout: 20000 });
+      const response = await page.goto(`http://127.0.0.1:${devMode ? 8086 : 8080}/${encodeURIComponent(args[1])}?query=${encodeURIComponent(query.join(','))}`, { timeout: 20000 });
+      if (!response?.ok()) throw new Error('Chart unavailable');
 
       // Set the view area to be captured by the screenshot (done before validation so the price axis
       // lands where we expect it)
@@ -6577,17 +4236,9 @@ async function chartsProcessingCluster() {
         // Usually a pair that does not exist (soft), but a long run of these means TradingView itself broke.
         featureHealth.fail(CHART_FEATURE, {
           soft: !data.selfTest, selfTest: !!data.selfTest,
-          detail: `The chart for "${data.originalQuery}" never drew a price axis (unknown pair, or TradingView not loading).`
+          detail: 'No chart price axis rendered.'
         });
-        if (data.interaction) {
-          data.interaction.editReply('Error: Chart failed to generate with your provided pair. Please try again.');
-        }
-        else {
-          message.reply('Unable to generate chart with your provided pair. Check your pair or try another exchange!')
-            .then(() => {
-              chartMessage.delete(); // Remove the placeholder
-            });
-        }
+        throw new Error('No chart price axis rendered');
       }
       else {
         console.log(pc.blue(`(ID:${chartID})`) + ` chart validation test ${pc.greenBright('passed!')}`);
@@ -6611,60 +4262,17 @@ async function chartsProcessingCluster() {
         const end = performance.now();
         console.log(pc.blue(`(ID:${chartID})`) + ' Execution time: ' + pc.green(`${((end - start) / 1000).toFixed(3)} seconds`));
 
-        if (data.interaction) {
-          await data.interaction.editReply({
-            files: [{
-              attachment: chartScreenshot,
-              name: 'tsukibotchart.png'
-            }],
-            components: buildChartControls(data.originalQuery, data.activeInterval)
-          });
-          featureHealth.ok(CHART_FEATURE);
-        }
-        else {
-          message.channel.send({
-            files: [{
-              attachment: chartScreenshot,
-              name: 'tsukibotchart.png'
-            }]
-          }).then(() => {
-            featureHealth.ok(CHART_FEATURE);
-            chartMessage.delete(); // Remove the placeholder
-          });
-        }
+        await data.interaction.editReply({
+          content: 'TradingView · ' + args[1].toUpperCase() + ' · interval ' + chartIntervalCode(data.originalQuery,data.activeInterval) + ' · ' + relativeTime(Date.now()),
+          files: [{ attachment: chartScreenshot, name: 'tsukibotchart.png', description: 'TradingView chart for ' + args[1].toUpperCase() }],
+          attachments: [],
+          components: buildChartControls(data.originalQuery, data.activeInterval)
+        });
+        featureHealth.ok(CHART_FEATURE);
       }
-      // Free up resources, then close the page
-      await page.goto('about:blank');
-      await page.close();
     } catch (err) {
-      console.log(pc.blue(`(ID:${chartID}) `) + err);
-      if (attempt < 3) {
-        attempt++;
-        let data2 = {
-          'message': message,
-          'interaction': data.interaction,
-          'args': args,
-          'originalQuery': data.originalQuery,
-          'activeInterval': data.activeInterval,
-          'chartMessage': chartMessage,
-          'attempt': attempt,
-          'chartID': chartID,
-          'selfTest': data.selfTest
-        };
-        cluster.queue(data2);
-      }
-      else {
-        // Every retry is spent. Both callers need telling; the slash-command path used to be left
-        // hanging on a deferred reply that nothing would ever edit. So does the owner.
-        featureHealth.fail(CHART_FEATURE, { detail: err, selfTest: !!data.selfTest });
-        if (data.interaction) {
-          await data.interaction.editReply('Sorry, chart generation failed after 3 attempts. Please try again shortly.')
-            .catch(() => { /* interaction expired */ });
-        }
-        else {
-          chartMessage.edit('```TradingView handler threw error' + ', all re-attempts exhausted :(' + '```');
-        }
-      }
+      if (err.message !== 'No chart price axis rendered') featureHealth.fail(CHART_FEATURE, { detail: err.name, selfTest: !!data.selfTest });
+      throw err;
     }
   });
 }
@@ -6723,16 +4331,9 @@ function runChartSelfTest() {
 // Collect and save Coin360 heatmap to cache
 async function getCoin360Heatmap() {
 
-  let fail = false;
   const grabHmap = async ({ page, data: url }) => {
-    // Open the page and wait for it to load up
-    await page.goto(url).catch(() => {
-      console.log(pc.red('Navigation failure while getting heatmap image. Will try again on next cycle.'));
-      fail = true;
-    });
-    if (fail) {
-      return;
-    }
+    const response = await page.goto(url, {waitUntil:'domcontentloaded', timeout:20000});
+    if (!response?.ok()) throw new Error('Heatmap unavailable');
 
     // Set the view area to be captured by the screenshot
     await page.setViewport({
@@ -6809,22 +4410,13 @@ async function getCoin360Heatmap() {
     return;
   }
 
-  await cluster.queue('https://coin360.com/widget/map?utm_source=embed_map', grabHmap);
+  await cluster.execute('https://coin360.com/widget/map?utm_source=embed_map', grabHmap);
 }
 
 // Convert USD price to ETH value
 function convertToETHPrice(priceUSD) {
-  let ETHPrice;
-  for (let i = 0; i < cgArrayDictParsed.length; i++) {
-    if (cgArrayDictParsed[i].id == 'ethereum') {
-      ETHPrice = cgArrayDictParsed[i].current_price;
-      break;
-    }
-  }
-  return priceUSD / ETHPrice;
+  return priceUSD / findCachedCoinById('ethereum')?.current_price;
 }
-
-// Abbreviate very large numbers
 
 // Run through new server procedure when the bot joins
 function joinProcedure(/*guild*/) {
@@ -6861,7 +4453,7 @@ function joinProcedure(/*guild*/) {
 
 // Convert a passed-in USD value to BTC value and return it
 function convertToBTCPrice(priceUSD) {
-  const BTCPrice = cgArrayDict.BTC.current_price;
+  const BTCPrice = findCachedCoinById('bitcoin')?.current_price;
   return priceUSD / BTCPrice;
 }
 
@@ -6934,8 +4526,7 @@ async function getCMCData() {
   // /cmc and /cc down with it until the next successful poll.
   if (!cmcJSON || !Array.isArray(cmcJSON.data) || cmcJSON.data.length === 0) {
     fails++;
-    console.error(pc.red(pc.bold('ERROR UPDATING CMC CACHE! This is attempt number: ' + pc.cyan(fails) + ' : API response below:')));
-    console.log(cmcJSON);
+    console.error('CMC snapshot unavailable', fails);
     return;
   }
 
@@ -6946,7 +4537,9 @@ async function getCMCData() {
     }
   }
 
+  if (!market.validPrice(nextCmcArrayDict.BTC?.quote?.USD?.price)) throw new Error('Incomplete market snapshot');
   cmcArrayDict = nextCmcArrayDict;
+  cmcUpdatedAt = Date.now();
   fails = 0;
 }
 
@@ -7016,69 +4609,37 @@ const CG_USER_AGENT = 'TsukiBot/1.0 (+https://github.com/EthyMoney/TsukiBot)';
  */
 async function cgFetch(path, init = {}) {
   const apiConfig = getCGRestConfig();
-  const startedAt = Date.now();
-  // Group by endpoint, not full URL: the query string carries coin ids and page numbers, which
-  // would make every request its own unique row and the report useless.
-  const endpoint = path.split('?')[0];
-
-  try {
-    const res = await fetch(apiConfig.baseUrl + path, {
-      ...init,
-      headers: {
-        accept: 'application/json',
-        'user-agent': CG_USER_AGENT,
-        ...apiConfig.headers,
-        ...(init.headers || {})
-      }
-    });
-
-    telemetry.recordSystemEvent('coingecko-call', {
-      subcommand: endpoint,
-      params: { endpoint, status: res.status, keyed: cgHasApiKey() },
-      // 429 still consumes the request even though it returns nothing useful, and separating it is
-      // how a rate limit becomes visible in the report instead of looking like ordinary traffic.
-      outcome: res.ok ? 'ok' : (res.status === 429 ? 'ratelimited' : 'error'),
-      errorKind: res.ok ? null : 'HTTP ' + res.status,
-      durationMs: Date.now() - startedAt
-    });
-
-    return res;
-  }
-  catch (err) {
-    telemetry.recordSystemEvent('coingecko-call', {
-      subcommand: endpoint,
-      params: { endpoint, status: 0, keyed: cgHasApiKey() },
-      outcome: 'error',
-      error: err,
-      durationMs: Date.now() - startedAt
-    });
-    throw err;
-  }
+  return trackedProvider(path.split('?')[0])(apiConfig.baseUrl + path, {
+    ...init, headers: { accept: 'application/json', 'user-agent': CG_USER_AGENT, ...apiConfig.headers, ...init.headers }
+  });
 }
 
-/*
-  Direct replacements for the coingecko-api npm package.
-
-  That package is from 2019 and predates CoinGecko's API keys entirely, so every call made through
-  it was sent unauthenticated no matter what key was configured — meaning /cg and /convert stayed on
-  the public per-IP rate limit while the cache refresh enjoyed the demo tier.
-
-  Note these return the API response directly. The old package wrapped everything in an extra
-  { success, message, code, data } envelope, which is why the call sites used to read `data.data`.
-*/
-
-async function cgSimplePrice(ids, vsCurrencies) {
-  const params = new URLSearchParams({
-    ids: ids.join(','),
-    vs_currencies: vsCurrencies.join(','),
-    include_24hr_vol: 'true',
-    include_24hr_change: 'true'
-  });
-  const res = await cgFetch('/simple/price?' + params.toString());
-  if (!res.ok) {
-    throw new Error(`CoinGecko /simple/price returned HTTP ${res.status}`);
-  }
-  return res.json();
+function trackedProvider(label) {
+  return async (url, options) => {
+    const endpoint = label === 'list' ? '/coins/list' : label;
+    const startedAt = Date.now();
+    const keyed = cgHasApiKey() && !String(url).includes('geckoterminal.com');
+    let status = 0;
+    let error;
+    try {
+      const response = await fetch(url, options);
+      status = response.status;
+      return response;
+    } catch (err) {
+      error = err;
+      throw err;
+    } finally {
+      const ok = status >= 200 && status < 300;
+      telemetry.recordSystemEvent('coingecko-call', {
+        subcommand: endpoint,
+        params: { endpoint, status, keyed },
+        outcome: ok ? 'ok' : (status === 429 ? 'ratelimited' : 'error'),
+        errorKind: ok || !status ? null : 'HTTP ' + status,
+        error,
+        durationMs: Date.now() - startedAt
+      });
+    }
+  };
 }
 
 async function cgGlobal() {
@@ -7155,7 +4716,12 @@ function loadCGCacheFromFile() {
   try {
     if (fs.existsSync('./common/cgCache.json')) {
       const cacheData = JSON.parse(fs.readFileSync('./common/cgCache.json', 'utf8'));
-      if (cacheData && cacheData.data && Array.isArray(cacheData.data) && cacheData.data.length > 0) {
+      if (!Array.isArray(cacheData?.data) || !cacheData.data.length) throw new SyntaxError('Malformed snapshot');
+      {
+        if (!cacheData.timestamp || cacheData.timestamp > Date.now() || Date.now()-cacheData.timestamp > maxQuoteAge) return false;
+        market.validateSnapshot(cacheData.data,0,CG_MAX_PAGES,maxQuoteAge);
+        cacheUpdatedAt = cacheData.timestamp;
+        refreshIndex();
         cgArrayDictParsed = [...cacheData.data];
         // Rebuild the dictionary
         cgArrayDict = {};
@@ -7171,7 +4737,11 @@ function loadCGCacheFromFile() {
       }
     }
   } catch (err) {
-    console.log(pc.yellow('Could not load CG cache from file: ' + err.message));
+    if (err instanceof SyntaxError) {
+      try { fs.renameSync('./common/cgCache.json', './common/cgCache.json.bad-' + Date.now()); }
+      catch { /* A read-only cache can still be rebuilt in memory. */ }
+    }
+    console.warn('Could not load market snapshot', err.name);
   }
   return false;
 }
@@ -7250,10 +4820,11 @@ async function getCGData(status) {
       'roi': null,
       'last_updated': '2021-01-01T00:00:00.000Z'
     });
-    cgArrayDict['BTC'] = cgArrayDictParsed[0];
-    cgArrayDict['ETH'] = cgArrayDictParsed[1];
-    console.log(pc.green('Dev mode enabled, pre-filled cache with 2 coins!'));
-    //return;
+    cacheUpdatedAt = Date.now();
+    cgArrayDictParsed.forEach(c => { c.last_updated = new Date().toISOString(); cgArrayDict[c.symbol.toUpperCase()] = c; });
+    refreshIndex();
+    cacheUpdateRunning = false;
+    return;
   }
 
   // Only one pass may be in flight at a time. A full keyless pass can run longer than the 30 minute
@@ -7304,7 +4875,7 @@ async function runCGDataPass(status) {
   }
 
   let page = 1;
-  let lastResSize = 0;
+  let lastResSize;
   let coinDataJsonArr = [];
   let progressPercentage = 0;
   const startTime = Date.now();
@@ -7355,8 +4926,9 @@ async function runCGDataPass(status) {
       throw new Error(`CoinGecko did not return page ${page} after ${CG_PAGE_ATTEMPTS} attempts.`);
     }
 
+    if (!Array.isArray(data) || (!data.length && page === 1)) throw new Error('No valid market data');
     for (const coin of data) {
-      coinDataJsonArr.push(coin);
+      coinDataJsonArr.push({ ...coin, fetchedAt: Date.now() });
     }
     page++;
     lastResSize = data.length;
@@ -7381,11 +4953,14 @@ async function runCGDataPass(status) {
 
 
   // sort by MC rank ascending order with nulls placed at the end
+  market.validateSnapshot(coinDataJsonArr,cgArrayDictParsed.length,CG_MAX_PAGES,maxQuoteAge);
   let marketDataFiltered = coinDataJsonArr.sort(function (a, b) {
     return (b.market_cap_rank != null) - (a.market_cap_rank != null) || a.market_cap_rank - b.market_cap_rank;
   });
 
   // update global
+  cacheUpdatedAt = Date.now();
+  refreshIndex();
   cgArrayDictParsed = [...marketDataFiltered];
 
   // Build the symbol-keyed cache from scratch and swap it in, rather than upserting into the old
@@ -7427,7 +5002,7 @@ async function updateExchangeRates() {
   const res = await fetch(`https://openexchangerates.org/api/latest.json?app_id=${keys['openexchangerates.org']}&base=USD`);
   if (res.ok) {
     const apiRes = await res.json();
-    forexRates = apiRes.rates;
+    forexRates = { ...apiRes.rates, USD: 1 };
     if (Object.keys(forexRates).length > 0) {
       console.log(pc.green(Object.keys(forexRates).length + ' fiat exchange rates updated!'));
     }
@@ -7451,15 +5026,15 @@ async function updateCoins() {
   // Awaited: the refresh is async, so reading the file first meant pairs_CG_arr was always reloaded
   // with the *previous* run's contents and newly listed coins stayed unknown for an extra cycle.
   // Pass the key config through so this call gets the same rate limit as the rest of the refresh.
-  const updated = await reloaderCG.update(getCGRestConfig());
+  const updated = await reloaderCG.update(getCGRestConfig(), trackedProvider('list'));
   if (!updated) {
     console.log(pc.yellow('Coin list refresh failed, keeping the previously known coins.'));
     return;
   }
   // Re-read the new set of coins
-  pairs_CG_arr = JSON.parse(await fs.promises.readFile('./common/coinsCGtickers.json', 'utf8'));
   try {
     cgCoinList = JSON.parse(await fs.promises.readFile('./common/coinsCG.json', 'utf8'));
+    refreshIndex();
   } catch (err) {
     console.log(pc.yellow('Could not reload the full coin list: ' + err.message));
   }
@@ -7480,68 +5055,26 @@ function initializeFiles() {
   // Output directory for the cached heatmap image. It is gitignored, so a fresh clone does not
   // have it and every heatmap capture failed with ENOENT until someone created it by hand.
   fs.mkdirSync('./chartscreens/generated-charts', { recursive: true });
-
-  //allowed coin pairs data from coin gecko (ticker symbols only, as array)
-  try {
-    pairs_CG_arr = JSON.parse(fs.readFileSync('./common/coinsCGtickers.json', 'utf8'));
-  } catch {
-    fs.appendFileSync('./common/coinsCGtickers.json', '[]');
-    console.log(pc.green('Automatically created new coinsCGtickers.json file.'));
-    pairs_CG_arr = JSON.parse(fs.readFileSync('./common/coinsCGtickers.json', 'utf8'));
-  }
-
-  // Full coin list, for resolving anything the market cache does not pre-load.
-  try {
-    cgCoinList = JSON.parse(fs.readFileSync('./common/coinsCG.json', 'utf8'));
-  } catch {
-    cgCoinList = [];
-    console.log(pc.yellow('coinsCG.json missing, so coins outside the market cache cannot be resolved until the next coin list refresh.'));
-  }
-
-  //server tags
-  if (fs.existsSync('tags.json')) {
-    try {
-      tagsJSON = JSON.parse(fs.readFileSync('tags.json', 'utf8'));
-    } catch {
-      console.log(pc.red('Error reading tags.json during initialization. Check the file for problems!'));
+  fs.mkdirSync('./common', { recursive:true });
+  function json(file, fallback, derived = false) {
+    if (!fs.existsSync(file)) return fallback;
+    try { return JSON.parse(fs.readFileSync(file,'utf8')); }
+    catch {
+      if (derived) {
+        try { fs.renameSync(file,file+'.bad-'+Date.now()); }
+        catch { console.warn('Could not quarantine a damaged cache file.'); }
+        return fallback;
+      }
+      throw new Error('Invalid JSON: ' + file);
     }
   }
-  else {
-    fs.appendFileSync('tags.json', '{"tags":[]}');
-    console.log(pc.green('Automatically created new tags.json file.'));
-    tagsJSON = JSON.parse(fs.readFileSync('tags.json', 'utf8'));
-  }
-
-  //coin metadata
-  if (fs.existsSync('./common/metadata.json')) {
-    try {
-      metadata = JSON.parse(fs.readFileSync('./common/metadata.json', 'utf8'));
-    } catch {
-      console.log(pc.red('Error reading metadata.json during initialization. Check the file for problems or regenerate it using getCoinMeta.js'));
-    }
-  }
-  else {
-    fs.appendFileSync('./common/metadata.json', '{}');
-    console.log(pc.green('Automatically created new metadata.json file.'));
-    metadata = JSON.parse(fs.readFileSync('./common/metadata.json', 'utf8'));
-  }
-
-  //api keys
-  if (fs.existsSync('./common/keys.api')) {
-    try {
-      keys = JSON.parse(fs.readFileSync('./common/keys.api', 'utf8'));
-    } catch {
-      console.log(pc.red('Error reading keys.api during initialization. Check the file for problems and verify its structure.'));
-      console.log(pc.blue('See step 3 in the first run steps at the top of main.js for how to setup this file with the needed keys'));
-      process.exit(1);
-    }
-  }
-  else {
-    fs.appendFileSync('./common/keys.api', '{}');
-    console.log(pc.yellowBright('Automatically created new keys.api file. YOU NEED TO POPULATE IT WITH YOUR API KEYS!!'));
-    console.log(pc.blue('See step 3 in the first run steps at the top of main.js for how to setup this file with the needed keys'));
-    process.exit(1);
-  }
+  cgCoinList = json('./common/coinsCG.json', [], true);
+  cgCoinList = Array.isArray(cgCoinList) ? cgCoinList.filter(c => c?.id && c.symbol && c.name) : [];
+  tagsJSON = devMode ? {tags:[]} : json('tags.json',{tags:[]});
+  metadata = json('./common/metadata.json',{data:[]}, true);
+  if (!Array.isArray(metadata?.data)) metadata = {data:[]};
+  metadata.data = metadata.data.filter(c => c?.slug);
+  keys = json(process.env.TSUKIBOT_KEYS_FILE || './common/keys.api',{});
 
   applyEnvironmentOverrides();
   validateRequiredKeys();
@@ -7587,11 +5120,8 @@ function applyEnvironmentOverrides() {
 function validateRequiredKeys() {
   // Only keys without which the bot cannot start at all. Feature-specific keys (translate,
   // coinalyze, top.gg) are deliberately not required: those commands degrade gracefully.
-  const requiredKeys = ['token', 'tsukibot', 'dbAddress'];
+  const requiredKeys = [devMode ? 'devToken' : 'token', 'tsukibot', 'dbAddress'];
   const missing = requiredKeys.filter(keyName => !keys[keyName]);
-  if (devMode && !keys.devToken) {
-    missing.push('devToken (required because the bot was started with -d)');
-  }
   if (missing.length > 0) {
     console.log(pc.red(pc.bold('FATAL: required configuration is missing: ' + missing.join(', '))));
     console.log(pc.blue('Set these in common/keys.api, or supply them as environment variables (see ENV_KEY_OVERRIDES in main.js).'));
@@ -7670,7 +5200,7 @@ function buildPortfolioChartHtml(data) {
   const legendRows = visible.map((slice, index) => `
     <div class="legend-row">
       <span class="dot" style="background:${PORTFOLIO_SLICE_COLORS[index % PORTFOLIO_SLICE_COLORS.length]}"></span>
-      <span class="sym">${slice.symbol}</span>
+      <span class="sym">${slice.symbol.replace(/[<>&"']/g, '')}</span>
       <span class="share">${slice.share.toFixed(1)}%</span>
     </div>`).join('') + (remainder.length
     ? `<div class="legend-row more">+${remainder.length} more (${remainder.reduce((sum, s) => sum + s.share, 0).toFixed(1)}%)</div>`
@@ -7683,7 +5213,7 @@ function buildPortfolioChartHtml(data) {
     ? `<div class="delta ${headlinePositive ? 'pos' : 'neg'}">` +
       `${headlinePositive ? '▲' : '▼'} ${headlinePositive ? '+' : ''}${headline.percent.toFixed(2)}%` +
       `<span class="delta-amt">${headline.amount >= 0 ? '+' : '-'}${headline.amountLabel}</span>` +
-      '<span class="delta-tf">24h</span></div>'
+      `<span class="delta-tf">${headline.label}</span></div>`
     : '';
 
   const maxMagnitude = Math.max(1, ...timeframes.map(t => Math.abs(t.percent)));
@@ -7746,7 +5276,7 @@ function buildPortfolioChartHtml(data) {
   .pos { color: #2ee08a; } .neg { color: #ff5a76; }
 </style></head><body>
   <div class="hero">
-    <div class="cap">Portfolio value</div>
+    <div class="cap">${data.valueLabel || 'Portfolio value'}</div>
     <div class="total">${totalLabel}</div>
     ${headlineHtml}
   </div>
@@ -7905,7 +5435,7 @@ function chartServer() {
 // Error event logging
 client.on('error', (err) => {
   console.log(pc.red(pc.bold('General bot client Error. ' + pc.cyan('(Likely a connection interruption, check network connection) Here is the details:'))));
-  console.error(err);
+  console.error(err.code || err.name);
 });
 
 // Telemetry lives in a memory buffer between flushes, so a restart would otherwise lose the last
