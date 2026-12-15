@@ -3,6 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const market = require('../src/market');
 const { convertAmount } = require('../src/ai-tools');
+const { confirmation, confirm, normalizedLink, csv } = require('../src/personal');
+const { dispatch } = require('../src/dispatcher');
 
 test('stable choices survive ticker collisions, including a rank-like ticker', () => {
   const top = { id: 'alpha', name: 'Alpha', symbol: 'A', market_cap_rank: 1 };
@@ -59,4 +61,59 @@ test('exact exchange symbols and unified percentages are retained', async () => 
   assert.match(quote, /0.05 BTC \(1.25%\)/);
   api.fetchTicker = async () => ({ symbol: 'ETH/USD', last: 1 });
   assert.equal(await market.exchangeQuote(api, 'poloniex', 'eth', 'btc'), null);
+});
+
+test('confirmations enforce ownership and single use, including double clicks', async () => {
+  let calls = 0;
+  const question = confirmation('1', 'Clear', 'Sure?', async () => {
+    calls++;
+    return 'Cleared';
+  });
+  const run = (id) =>
+    confirm({
+      customId: question.components[0].components[0].custom_id,
+      user: { id },
+      deferUpdate: async () => {},
+      editReply: async () => {},
+      reply: async () => {}
+    });
+  await run('2');
+  assert.equal(calls, 0);
+  await Promise.all([run('1'), run('1')]);
+  assert.equal(calls, 1);
+  assert.equal(normalizedLink('example.org'), 'https://example.org/');
+  assert.equal(normalizedLink('https://user:password@example.org'), null);
+  assert.equal(normalizedLink('file:///example.org'), null);
+  assert.ok(
+    csv([['=SUM(1,2)', -5]])
+      .toString()
+      .includes("'=SUM")
+  );
+});
+
+test('a deferred handler that falls through is recovered and recorded as failed', async () => {
+  let result;
+  const i = {
+    commandName: 'mc',
+    user: {},
+    deferReply: async () => {
+      i.deferred = true;
+    },
+    editReply: async (msg) => {
+      i.replied = true;
+      i.content = msg;
+    }
+  };
+  await dispatch(i, {
+    dbReady: true,
+    log() {},
+    telemetry: {
+      recordCommand: (_, data) => {
+        result = data;
+      }
+    },
+    handle: async () => {}
+  });
+  assert.equal(result.outcome, 'error');
+  assert.match(i.content, /help topic:mc/);
 });
