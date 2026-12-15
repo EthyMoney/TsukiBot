@@ -293,7 +293,27 @@ function scheduleFlush() {
  * concurrently with itself: the buffer is swapped out before the await.
  * @returns {Promise<number>} rows written
  */
-async function flush() {
+let lastFlushAt = 0;
+const writes = new Set();
+function flush() {
+  const work = writeBatch();
+  writes.add(work);
+  work.finally(() => writes.delete(work));
+  return work;
+}
+
+async function forget(user) {
+  for (const [key, pending] of pendingAutocomplete) {
+    if (pending.event.userId === user) {
+      clearTimeout(pending.timer);
+      pendingAutocomplete.delete(key);
+    }
+  }
+  buffer = buffer.filter(event => event.userId !== user);
+  await Promise.all([...writes]);
+}
+
+async function writeBatch() {
   if (!pool || buffer.length === 0) return 0;
   const batch = buffer;
   buffer = [];
@@ -309,6 +329,7 @@ async function flush() {
   try {
     const { text, values } = buildInsert(batch);
     await pool.query(text, values);
+    lastFlushAt = Date.now();
     if (warnedAboutFailure) {
       log('Telemetry writes have recovered.');
       warnedAboutFailure = false;
@@ -381,11 +402,24 @@ function describeActor(interaction) {
  * @param {any} [result.error]
  * @param {number} [result.durationMs]
  */
+function safeError(err) {
+  return typeof err.code === 'number' ? classifyError(err) : String(err.name || 'Error').slice(0, 64);
+}
+
 function recordCommand(interaction, result = {}) {
   if (!pool) return;
   try {
     const command = interaction.commandName;
-    const { params, subcommand } = flattenOptions(interaction.options && interaction.options.data);
+    const { params: raw, subcommand } = flattenOptions(interaction.options && interaction.options.data);
+    // Never persist free text or the contents of a private command.
+    const params = {};
+    if (command === 'price' && raw.exchange) params.exchange = raw.exchange;
+    if (['price', 'funding', 'ath', 'mc', 'info', 'compare', 'why', 'cg'].includes(command)) {
+      for (const key of ['coin', 'coin1', 'coin2', 'coins', 'vs']) {
+        const symbols = String(raw[key] || '').split(/\s+/).filter(v => /^[a-z0-9]{1,10}$/i.test(v));
+        if (symbols.length) params[key] = symbols.slice(0, 25).join(' ');
+      }
+    }
     record({
       eventType: 'command',
       command,
@@ -394,7 +428,7 @@ function recordCommand(interaction, result = {}) {
       params,
       coins: extractCoins(command, params),
       outcome: result.outcome || 'ok',
-      errorKind: result.error ? classifyError(result.error) : null,
+      errorKind: result.error ? safeError(result.error) : null,
       durationMs: result.durationMs
     });
   }
@@ -414,15 +448,15 @@ function recordButton(interaction, result = {}) {
   try {
     const customId = interaction.customId || '';
     const [kind, ...rest] = customId.split(':');
+    if (kind === 'confirm') return;
     record({
       eventType: 'button',
       command: kind || 'button',
-      subcommand: rest.length ? rest[0] : null,
+      subcommand: kind === 'chart' ? rest[0] : null,
       ...describeActor(interaction),
-      params: { custom_id: customId.slice(0, MAX_PARAM_CHARS) },
-      coins: extractCoins('c', { query: rest.slice(1).join(':') }),
+      params: null,
       outcome: result.outcome || 'ok',
-      errorKind: result.error ? classifyError(result.error) : null,
+      errorKind: result.error ? safeError(result.error) : null,
       durationMs: result.durationMs
     });
   }
@@ -457,7 +491,7 @@ function recordAutocomplete(interaction) {
     const previous = pendingAutocomplete.get(key);
     if (previous) {
       clearTimeout(previous.timer);
-      const older = previous.event.params.query;
+      const older = previous.query;
       const continuation = query.startsWith(older) || older.startsWith(query);
       // An unrelated query means the earlier search finished; keep it.
       if (!continuation) record(previous.event);
@@ -468,19 +502,18 @@ function recordAutocomplete(interaction) {
       command,
       subcommand: focused.name,
       ...describeActor(interaction),
-      params: { query: query.slice(0, MAX_PARAM_CHARS), option: focused.name },
-      coins: extractCoins(command, { [focused.name]: query }),
+      params: { option: focused.name },
       outcome: 'ok'
     };
 
     const timer = setTimeout(() => {
       pendingAutocomplete.delete(key);
       // An empty search is the user opening the picker, not looking for anything.
-      if (event.params.query) record(event);
+      if (query) record(event);
     }, AUTOCOMPLETE_SETTLE_MS);
     if (typeof timer.unref === 'function') timer.unref();
 
-    pendingAutocomplete.set(key, { event, timer });
+    pendingAutocomplete.set(key, { event, timer, query });
   }
   catch (err) {
     logError('Telemetry could not record an autocomplete: ' + (err && err.message));
@@ -494,8 +527,21 @@ function recordAutocomplete(interaction) {
  * @param {string} command
  * @param {object} details
  */
+const SYSTEM_PARAMS = {
+  'ai-call': ['model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
+    'web_searches', 'requests', 'fell_back', 'est_cost_usd'],
+  'coingecko-call': ['endpoint', 'status', 'keyed'],
+  'scheduled-post': ['job_id', 'state'],
+  'alert-fired': ['delivery', 'state'],
+  'usage-digest': ['days', 'timezone'],
+  'usage-watchdog': ['conditions'],
+  'error-summary': ['telemetry_errors', 'log_lines'],
+  'coin-not-found': ['suggested']
+};
+
 function recordSystemEvent(command, details = {}) {
   if (!pool) return;
+  const allowed = Object.hasOwn(SYSTEM_PARAMS, command) ? SYSTEM_PARAMS[command] : [];
   record({
     eventType: 'system',
     command,
@@ -505,12 +551,13 @@ function recordSystemEvent(command, details = {}) {
     guildId: details.guildId || null,
     guildName: details.guildName || null,
     channelId: details.channelId || null,
-    params: details.params || null,
-    coins: details.coins || null,
+    params: details.params ? Object.fromEntries(Object.entries(details.params)
+      .filter(([key]) => allowed.includes(key))) : null,
+    coins: null,
     outcome: details.outcome || 'ok',
     // An explicit kind wins over a thrown error, so a caller that already knows the failure
     // (an HTTP status, say) can group by that instead of a generic message.
-    errorKind: details.errorKind || (details.error ? classifyError(details.error) : null),
+    errorKind: details.errorKind || (details.error ? safeError(details.error) : null),
     durationMs: details.durationMs
   });
 }
@@ -523,7 +570,7 @@ function recordSystemEvent(command, details = {}) {
 async function shutdown() {
   for (const [key, pending] of pendingAutocomplete) {
     clearTimeout(pending.timer);
-    if (pending.event.params.query) record(pending.event);
+    if (pending.query) record(pending.event);
     pendingAutocomplete.delete(key);
   }
   if (flushTimer) {
@@ -538,6 +585,7 @@ async function shutdown() {
  */
 function getWriterStats() {
   return {
+    lastFlushAt,
     buffered: buffer.length,
     pendingAutocomplete: pendingAutocomplete.size,
     dropped: droppedEvents
@@ -553,6 +601,7 @@ module.exports = {
   recordAutocomplete,
   recordSystemEvent,
   flush,
+  forget,
   shutdown,
   getWriterStats,
   // pure helpers, exported for tests

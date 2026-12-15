@@ -147,6 +147,7 @@ async function withDashboard(fn, overrides = {}) {
   const telemetry = 'telemetry' in overrides ? overrides.telemetry : makeTelemetry();
   const errors = [];
   const dash = createDashboard({
+    secure: overrides.secure, readiness: overrides.readiness,
     reports,
     telemetry,
     getBudget: () => 12345,
@@ -187,7 +188,7 @@ function request(url, headers = {}) {
 
 function signedIn(dash) {
   const { token } = dash.mintToken();
-  return { cookie: `tsuki_dash=${token}` };
+  return { cookie: `tsuki_dash=${dash.redeem(token)}` };
 }
 
 /* --------------------------------------------------------------------------
@@ -231,6 +232,16 @@ test('localYmd uses the local calendar fields of a Date', () => {
  *  Auth
  * -------------------------------------------------------------------------- */
 
+test('liveness stays available while readiness fails and remote sessions require HTTPS', () => withDashboard(async ({base,dash}) => {
+  assert.equal((await request(base+'/livez')).status,200);
+  assert.equal((await request(base+'/readyz')).status,503);
+  const url=base+'/dash?token='+dash.mintToken().token;
+  assert.equal((await request(url)).status,403);
+  const login=await request(url,{'x-forwarded-proto':'https'});
+  assert.equal(login.status,302);
+  assert.match(login.headers['set-cookie'][0],/Secure/);
+}, {secure:true,readiness:()=>false}));
+
 test('/healthz is open without a token', () => withDashboard(async ({ base }) => {
   const res = await request(`${base}/healthz`);
   assert.equal(res.status, 200);
@@ -260,7 +271,7 @@ test('/api/usage/overview without a token is a 401 JSON error', () => withDashbo
 test('/dash?token=<valid> sets an HttpOnly cookie and redirects to /dash without the token', () => withDashboard(async ({ base, dash }) => {
   const { token, expiresAt } = dash.mintToken();
   assert.match(token, /^[0-9a-f]{32}$/);
-  assert.ok(expiresAt > Date.now() + DEFAULT_TOKEN_TTL_MS - 5000);
+  assert.ok(expiresAt > Date.now() + 295000 && expiresAt <= Date.now() + 300000);
   assert.equal(dash.tokenCount(), 1);
 
   const res = await request(`${base}/dash?token=${token}`);
@@ -269,7 +280,10 @@ test('/dash?token=<valid> sets an HttpOnly cookie and redirects to /dash without
   const cookies = res.headers['set-cookie'];
   assert.ok(Array.isArray(cookies) && cookies.length === 1, 'exactly one Set-Cookie');
   const cookie = cookies[0];
-  assert.match(cookie, new RegExp(`^tsuki_dash=${token};`));
+  assert.match(cookie, /^tsuki_dash=[a-f0-9]{32};/);
+  assert.ok(!cookie.includes(token));
+  assert.equal((await request(`${base}/dash?token=${token}`)).status, 401);
+  assert.equal((await request(`${base}/dash`, { cookie: `tsuki_dash=${token}` })).status, 401);
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
   assert.match(cookie, /Path=\//);
@@ -283,11 +297,11 @@ test('the redirect keeps other query parameters and sends / to /dash', () => wit
   assert.equal(res.status, 302);
   assert.equal(res.headers.location, '/dash?days=7&tz=UTC');
 
-  const root = await request(`${base}/?token=${token}`);
+  const root = await request(`${base}/?token=${dash.mintToken().token}`);
   assert.equal(root.status, 302);
   assert.equal(root.headers.location, '/dash');
 
-  const rootWithCookie = await request(`${base}/`, { cookie: `tsuki_dash=${token}` });
+  const rootWithCookie = await request(`${base}/`, signedIn(dash));
   assert.equal(rootWithCookie.status, 302);
   assert.equal(rootWithCookie.headers.location, '/dash');
 }));
@@ -331,7 +345,7 @@ test('a valid ?token= still signs in when an invalid cookie is present, and an i
   const { token } = dash.mintToken();
   const res = await request(`${base}/dash?token=${token}`, { cookie: 'tsuki_dash=' + 'a'.repeat(32) });
   assert.equal(res.status, 302);
-  const ok = await request(`${base}/api/usage/meta?token=${'b'.repeat(32)}`, { cookie: `tsuki_dash=${token}` });
+  const ok = await request(`${base}/api/usage/meta?token=${'b'.repeat(32)}`, { cookie: res.headers['set-cookie'][0].split(';')[0] });
   assert.equal(ok.status, 200);
 }));
 
@@ -486,9 +500,9 @@ test('a report that throws yields a 500 JSON error and is logged', async () => {
     const res = await request(`${base}/api/usage/users`, signedIn(dash));
     assert.equal(res.status, 500);
     assert.equal(res.headers['cache-control'], 'no-store');
-    assert.deepEqual(res.json, { error: 'relation "tsukibot.usage_events" does not exist' });
+    assert.deepEqual(res.json, { error: 'Internal error' });
     assert.equal(errors.length, 1);
-    assert.match(errors[0], /\/api\/usage\/users/);
+    assert.match(errors[0], /GET \/users failed/);
   }, { reports });
 });
 

@@ -109,15 +109,15 @@ async function getOverview(days) {
   const [totals] = await query(`
     SELECT
       COUNT(*)                                                    AS events,
-      COUNT(DISTINCT user_id)                                     AS users,
-      COUNT(DISTINCT guild_id)                                    AS guilds,
-      COUNT(DISTINCT command)                                     AS commands,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users,
+      COUNT(DISTINCT guild_id) FILTER (WHERE event_type <> 'system') AS guilds,
+      COUNT(DISTINCT command) FILTER (WHERE event_type = 'command') AS commands,
       COUNT(*) FILTER (WHERE event_type = 'command')              AS command_events,
       COUNT(*) FILTER (WHERE event_type = 'autocomplete')         AS autocomplete_events,
       COUNT(*) FILTER (WHERE event_type = 'button')               AS button_events,
       COUNT(*) FILTER (WHERE event_type = 'system')               AS system_events,
-      COUNT(*) FILTER (WHERE outcome = 'error')                   AS errors,
-      COUNT(*) FILTER (WHERE guild_id IS NULL)                    AS dm_events,
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired'))                   AS errors,
+      COUNT(*) FILTER (WHERE guild_id IS NULL AND event_type <> 'system')                    AS dm_events,
       ROUND(AVG(duration_ms) FILTER (WHERE event_type = 'command'))  AS avg_ms,
       PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY duration_ms)
                                   FILTER (WHERE event_type = 'command')  AS p50_ms,
@@ -135,9 +135,9 @@ async function getOverview(days) {
   // window the rest of the report uses.
   const [actives] = await query(`
     SELECT
-      COUNT(DISTINCT user_id) FILTER (WHERE occurred_at > NOW() - INTERVAL '1 day')   AS dau,
-      COUNT(DISTINCT user_id) FILTER (WHERE occurred_at > NOW() - INTERVAL '7 days')  AS wau,
-      COUNT(DISTINCT user_id) FILTER (WHERE occurred_at > NOW() - INTERVAL '30 days') AS mau,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system' AND occurred_at > NOW() - INTERVAL '1 day')   AS dau,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system' AND occurred_at > NOW() - INTERVAL '7 days')  AS wau,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system' AND occurred_at > NOW() - INTERVAL '30 days') AS mau,
       COUNT(*)                FILTER (WHERE occurred_at > NOW() - INTERVAL '1 day')   AS events_today
     FROM tsukibot.usage_events
   `);
@@ -176,7 +176,7 @@ async function getActivityRate() {
       MIN(occurred_at)                                                   AS first_event,
       EXTRACT(EPOCH FROM (NOW() - MIN(occurred_at))) / 60                AS tracked_minutes
     FROM tsukibot.usage_events
-    WHERE event_type IN ('command', 'button')
+    WHERE event_type = 'command'
   `);
   return row;
 }
@@ -212,9 +212,7 @@ function perMinuteRate(stats) {
 /**
  * CoinGecko spend, broken down by endpoint.
  *
- * cgFetch records one row per request, and one request is one credit, so this is an exact count
- * rather than an estimate. A demo key allows 10,000 a month, which is easy to blow through without
- * knowing where it went.
+ * Recorded requests include errors and retries. Only the provider knows billed usage.
  *
  * @param {number} days
  */
@@ -223,8 +221,9 @@ async function getApiCreditsByEndpoint(days) {
     SELECT
       COALESCE(params->>'endpoint', subcommand, 'unknown')       AS endpoint,
       COUNT(*)                                                   AS calls,
+      COUNT(*) FILTER (WHERE params->>'keyed'='true')            AS keyed_calls,
       COUNT(*) FILTER (WHERE outcome = 'ratelimited')            AS ratelimited,
-      COUNT(*) FILTER (WHERE outcome = 'error')                  AS errors,
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired'))                  AS errors,
       ROUND(AVG(duration_ms))                                    AS avg_ms,
       MAX(occurred_at)                                           AS last_call
     FROM tsukibot.usage_events
@@ -293,7 +292,7 @@ async function getTopCommands(days, limit, includeAutocomplete = false, { priorW
       COUNT(DISTINCT user_id)                     AS users,
       COUNT(DISTINCT guild_id)                    AS guilds,
       ROUND(AVG(duration_ms))                     AS avg_ms,
-      COUNT(*) FILTER (WHERE outcome = 'error')   AS errors,
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired'))   AS errors,
       MAX(occurred_at)                            AS last_used
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $4::interval - $1::interval
@@ -347,7 +346,7 @@ async function getTopGuilds(days, limit) {
       MAX(occurred_at)                       AS last_used
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $1::interval
-      AND guild_id IS NOT NULL
+      AND guild_id IS NOT NULL AND event_type <> 'system'
     GROUP BY guild_id
     ORDER BY events DESC
     LIMIT $2
@@ -371,6 +370,7 @@ async function getTopCoins(days, limit, { priorWindow = false } = {}) {
     FROM tsukibot.usage_events, UNNEST(coins) AS coin
     WHERE occurred_at > NOW() - $3::interval - $1::interval
       AND occurred_at <= NOW() - $3::interval
+      AND event_type <> 'system'
     GROUP BY coin
     ORDER BY requests DESC
     LIMIT $2
@@ -392,7 +392,7 @@ async function getHourlyActivity(days, timezone) {
     SELECT
       EXTRACT(HOUR FROM occurred_at AT TIME ZONE $2)::int AS hour,
       COUNT(*)                                            AS events,
-      COUNT(DISTINCT user_id)                             AS users
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $1::interval
     GROUP BY hour
@@ -410,7 +410,7 @@ async function getWeekdayActivity(days, timezone) {
     SELECT
       EXTRACT(DOW FROM occurred_at AT TIME ZONE $2)::int AS weekday,
       COUNT(*)                                           AS events,
-      COUNT(DISTINCT user_id)                            AS users
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $1::interval
     GROUP BY weekday
@@ -429,7 +429,7 @@ async function getActivityGrid(days, timezone) {
       EXTRACT(DOW  FROM occurred_at AT TIME ZONE $2)::int AS weekday,
       EXTRACT(HOUR FROM occurred_at AT TIME ZONE $2)::int AS hour,
       COUNT(*)                                            AS events,
-      COUNT(DISTINCT user_id)                             AS users
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $1::interval
     GROUP BY weekday, hour
@@ -446,8 +446,8 @@ async function getDailySeries(days, timezone) {
     SELECT
       DATE(occurred_at AT TIME ZONE $2)  AS day,
       COUNT(*)                           AS events,
-      COUNT(DISTINCT user_id)            AS users,
-      COUNT(*) FILTER (WHERE outcome = 'error') AS errors
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users,
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired')) AS errors
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $1::interval
     GROUP BY day
@@ -561,7 +561,7 @@ async function getAiUsage(days, { priorWindow = false } = {}) {
 async function getLookupMisses(days, limit) {
   return query(`
     SELECT
-      LOWER(params->>'query')                     AS query,
+      '/' || COALESCE(subcommand,'unknown')        AS query,
       COUNT(*)                                     AS misses,
       COUNT(DISTINCT user_id)                      AS users,
       MAX(params->>'suggested')                    AS suggested,
@@ -588,12 +588,12 @@ async function getErrors(days, limit, { priorWindow = false } = {}) {
       command,
       COALESCE(error_kind, 'unknown') AS error_kind,
       COUNT(*)                        AS occurrences,
-      COUNT(DISTINCT user_id)         AS users_affected,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users_affected,
       MAX(occurred_at)                AS last_seen
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $3::interval - $1::interval
       AND occurred_at <= NOW() - $3::interval
-      AND outcome = 'error'
+      AND outcome IN ('error', 'expired')
     GROUP BY command, error_kind
     ORDER BY occurrences DESC
     LIMIT $2
@@ -640,14 +640,14 @@ async function getGrowth(days, timezone) {
   return query(`
     WITH firsts AS (
       SELECT user_id, MIN(occurred_at) AS first_seen
-      FROM tsukibot.usage_events
+      FROM tsukibot.usage_events WHERE event_type <> 'system'
       GROUP BY user_id
     ),
     daily AS (
       SELECT DATE(e.occurred_at AT TIME ZONE $2) AS day, e.user_id,
              MIN(f.first_seen) AS first_seen
       FROM tsukibot.usage_events e JOIN firsts f ON f.user_id = e.user_id
-      WHERE e.occurred_at > NOW() - $1::interval
+      WHERE e.event_type <> 'system' AND e.occurred_at > NOW() - $1::interval
       GROUP BY day, e.user_id
     )
     SELECT day,
@@ -730,26 +730,25 @@ async function getStorageStats() {
  * @param {number} days
  * @returns {Promise<number>} rows deleted
  */
-async function pruneOlderThan(days) {
-  const result = await pool.query(
-    'DELETE FROM tsukibot.usage_events WHERE occurred_at < NOW() - $1::interval',
-    [windowInterval(days)]
-  );
+async function prunePreview(days) {
+  const [row] = await query(`WITH bounds AS (
+    SELECT NOW() - $1::interval AS cutoff, COALESCE(MAX(event_id),0) AS ceiling FROM tsukibot.usage_events
+  ) SELECT cutoff::text, ceiling::text, (SELECT COUNT(*) FROM tsukibot.usage_events
+    WHERE occurred_at < cutoff AND event_id <= ceiling) AS count FROM bounds`, [windowInterval(days)]);
+  return { ...row, count: Number(row.count) };
+}
+
+async function pruneOlderThan(days, snapshot) {
+  const { cutoff, ceiling, count } = snapshot || await prunePreview(days);
+  const result = await pool.query(`WITH chosen AS MATERIALIZED (
+    SELECT event_id FROM tsukibot.usage_events WHERE occurred_at < $1::timestamptz AND event_id <= $2
+  ) DELETE FROM tsukibot.usage_events WHERE event_id IN (SELECT event_id FROM chosen)
+    AND (SELECT count(*) FROM chosen) = $3`, [cutoff, ceiling, count]);
   return result.rowCount;
 }
 
-/**
- * How many rows a prune would remove. Shown on the confirmation button so the
- * admin confirms a number they have seen, not a cutoff they have imagined.
- * @param {number} days
- * @returns {Promise<number>}
- */
 async function countOlderThan(days) {
-  const [row] = await query(
-    'SELECT COUNT(*) AS rows FROM tsukibot.usage_events WHERE occurred_at < NOW() - $1::interval',
-    [windowInterval(days)]
-  );
-  return Number(row.rows) || 0;
+  return (await prunePreview(days)).count;
 }
 
 /**
@@ -814,14 +813,14 @@ async function getOverviewComparison(days) {
     SELECT
       COUNT(*)                FILTER (WHERE occurred_at >  NOW() - $1::interval)   AS events,
       COUNT(*)                FILTER (WHERE occurred_at <= NOW() - $1::interval)   AS prior_events,
-      COUNT(DISTINCT user_id) FILTER (WHERE occurred_at >  NOW() - $1::interval)   AS users,
-      COUNT(DISTINCT user_id) FILTER (WHERE occurred_at <= NOW() - $1::interval)   AS prior_users,
-      COUNT(DISTINCT guild_id) FILTER (WHERE occurred_at >  NOW() - $1::interval)  AS guilds,
-      COUNT(DISTINCT guild_id) FILTER (WHERE occurred_at <= NOW() - $1::interval)  AS prior_guilds,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system' AND occurred_at >  NOW() - $1::interval)   AS users,
+      COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system' AND occurred_at <= NOW() - $1::interval)   AS prior_users,
+      COUNT(DISTINCT guild_id) FILTER (WHERE event_type <> 'system' AND occurred_at >  NOW() - $1::interval) AS guilds,
+      COUNT(DISTINCT guild_id) FILTER (WHERE event_type <> 'system' AND occurred_at <= NOW() - $1::interval) AS prior_guilds,
       COUNT(*) FILTER (WHERE event_type = 'command' AND occurred_at >  NOW() - $1::interval) AS command_events,
       COUNT(*) FILTER (WHERE event_type = 'command' AND occurred_at <= NOW() - $1::interval) AS prior_command_events,
-      COUNT(*) FILTER (WHERE outcome = 'error' AND occurred_at >  NOW() - $1::interval)      AS errors,
-      COUNT(*) FILTER (WHERE outcome = 'error' AND occurred_at <= NOW() - $1::interval)      AS prior_errors,
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired') AND occurred_at >  NOW() - $1::interval)      AS errors,
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired') AND occurred_at <= NOW() - $1::interval)      AS prior_errors,
       COUNT(*) FILTER (WHERE command = 'coingecko-call' AND occurred_at >  NOW() - $1::interval) AS credits,
       COUNT(*) FILTER (WHERE command = 'coingecko-call' AND occurred_at <= NOW() - $1::interval) AS prior_credits,
       PERCENTILE_DISC(0.95) WITHIN GROUP (ORDER BY duration_ms)
@@ -1075,9 +1074,9 @@ async function getErrorRateWindows(hours) {
   const [row] = await query(`
     SELECT
       COUNT(*) FILTER (WHERE occurred_at > NOW() - $1::interval)                          AS recent_events,
-      COUNT(*) FILTER (WHERE occurred_at > NOW() - $1::interval AND outcome = 'error')    AS recent_errors,
+      COUNT(*) FILTER (WHERE occurred_at > NOW() - $1::interval AND outcome IN ('error', 'expired'))    AS recent_errors,
       COUNT(*)                                                                             AS baseline_events,
-      COUNT(*) FILTER (WHERE outcome = 'error')                                            AS baseline_errors
+      COUNT(*) FILTER (WHERE outcome IN ('error', 'expired'))                                            AS baseline_errors
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - INTERVAL '7 days'
       AND event_type IN ('command', 'button')
@@ -1093,9 +1092,9 @@ async function getErrorRateWindows(hours) {
 async function getRecentErrorKinds(hours, limit) {
   return query(`
     SELECT command, COALESCE(error_kind, 'unknown') AS error_kind,
-           COUNT(*) AS occurrences, COUNT(DISTINCT user_id) AS users_affected
+           COUNT(*) AS occurrences, COUNT(DISTINCT user_id) FILTER (WHERE event_type <> 'system') AS users_affected
     FROM tsukibot.usage_events
-    WHERE occurred_at > NOW() - $1::interval AND outcome = 'error'
+    WHERE occurred_at > NOW() - $1::interval AND outcome IN ('error', 'expired')
       AND event_type IN ('command', 'button')
     GROUP BY command, error_kind
     ORDER BY occurrences DESC
@@ -1150,17 +1149,11 @@ async function getRecentRateLimits(hours) {
  *  (see docs/schema-additions.sql and the original profiles table), and a
  *  report on "how is the bot actually used" has to read both.
  *
- *  Watchlists are the awkward one: tsukibot.profiles stores each user's list
- *  as one character(1000) string like "{btc,eth,sol}", so it is split with
- *  string functions. The splitting CTE is shared by the two watchlist queries.
- * -------------------------------------------------------------------------- */
-
+ *  Watchlists now have one entry per asset ID and owner.
+ */
 const WATCHLIST_CTE = `
     WITH lists AS (
-      SELECT id,
-             ARRAY_REMOVE(STRING_TO_ARRAY(REGEXP_REPLACE(TRIM(coins), '[{}\\s]', '', 'g'), ','), '') AS coins
-      FROM tsukibot.profiles
-      WHERE coins IS NOT NULL
+      SELECT user_id AS id, array_agg(symbol) AS coins FROM tsukibot.watch_assets GROUP BY user_id
     )`;
 
 /** Standing price alerts. */
@@ -1236,8 +1229,7 @@ async function getScheduleSummary() {
       COUNT(DISTINCT guild_id)                      AS guilds,
       COUNT(DISTINCT created_by)                    AS users,
       COUNT(*) FILTER (WHERE last_run IS NULL)      AS never_run,
-      COUNT(*) FILTER (WHERE last_run IS NOT NULL
-                         AND last_run + (interval_minutes * 2 * INTERVAL '1 minute') < NOW()) AS stale,
+      COUNT(*) FILTER (WHERE NOT paused AND next_due + (interval_minutes * INTERVAL '1 minute') < NOW()) AS stale,
       MIN(last_run)                                 AS oldest_run,
       MAX(last_run)                                 AS latest_run
     FROM tsukibot.scheduled_posts
@@ -1281,7 +1273,7 @@ async function getWatchlistSummary() {
  */
 async function getWatchlistCoins(limit) {
   return query(`${WATCHLIST_CTE}
-    SELECT UPPER(c) AS coin, COUNT(*) AS users
+    SELECT UPPER(c) AS coin, COUNT(DISTINCT id) AS users
     FROM lists, UNNEST(coins) AS c
     GROUP BY UPPER(c)
     ORDER BY users DESC
@@ -1328,10 +1320,10 @@ async function getFeatureActivity(days) {
       COUNT(*) FILTER (WHERE command = 'portfolio' AND subcommand = 'set' AND event_type = 'command' AND outcome = 'ok')  AS portfolio_sets,
       COUNT(*) FILTER (WHERE command = 'schedule' AND subcommand = 'create' AND event_type = 'command' AND outcome = 'ok') AS schedules_created,
       COUNT(*) FILTER (WHERE command = 'schedule' AND subcommand = 'delete' AND event_type = 'command' AND outcome = 'ok') AS schedules_deleted,
-      COUNT(*) FILTER (WHERE command = 'scheduled-post')                                                                   AS posts_run,
-      COUNT(*) FILTER (WHERE command = 'scheduled-post' AND outcome = 'error')                                            AS posts_failed,
-      COUNT(*) FILTER (WHERE command IN ('tbpa', 'tbpa-add', 'tbpa-remove') AND event_type = 'command')                   AS watchlist_uses,
-      COUNT(DISTINCT user_id) FILTER (WHERE command IN ('tbpa', 'tbpa-add', 'tbpa-remove') AND event_type = 'command')   AS watchlist_users
+      COUNT(*) FILTER (WHERE command = 'scheduled-post' AND outcome = 'ok')                                                                   AS posts_run,
+      COUNT(*) FILTER (WHERE command = 'scheduled-post' AND outcome IN ('error', 'expired'))                                            AS posts_failed,
+      COUNT(*) FILTER (WHERE command IN ('watchlist', 'tbpa', 'tbpa-add', 'tbpa-remove') AND event_type = 'command')                   AS watchlist_uses,
+      COUNT(DISTINCT user_id) FILTER (WHERE command IN ('watchlist', 'tbpa', 'tbpa-add', 'tbpa-remove') AND event_type = 'command')   AS watchlist_users
     FROM tsukibot.usage_events
     WHERE occurred_at > NOW() - $1::interval
   `, [windowInterval(days)]);
@@ -1475,6 +1467,7 @@ module.exports = {
   getRecentEvents,
   getRecentEventsFiltered,
   getStorageStats,
+  prunePreview,
   countOlderThan,
   pruneOlderThan
 };

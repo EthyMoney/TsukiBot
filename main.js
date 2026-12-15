@@ -64,7 +64,6 @@
 // Node stuff
 const process = require('node:process');
 const crypto = require('node:crypto');
-const os = require('node:os');
 
 // Dev mode to disable unnecessary operations for testing
 const devMode = (process.argv[2] === '-d') ? true : false;
@@ -183,6 +182,7 @@ telemetryReports.init({ dbPool });
 // else has to be listed explicitly in keys.api as "botAdmins": ["id", ...]. Falling back to the
 // owner means a fresh install has working access control without any configuration.
 const configuredAdmins = new Set(Array.isArray(keys.botAdmins) ? keys.botAdmins.map(String) : []);
+const dataAdmins = new Set(Array.isArray(keys.dataAdmins) ? keys.dataAdmins.map(String) : []);
 let applicationOwnerIds = new Set();
 
 /**
@@ -193,7 +193,10 @@ let applicationOwnerIds = new Set();
  * @returns {boolean}
  */
 function isBotAdmin(userId) {
-  return configuredAdmins.has(String(userId)) || applicationOwnerIds.has(String(userId));
+  return configuredAdmins.has(String(userId)) || isDataAdmin(userId);
+}
+function isDataAdmin(id) {
+  return applicationOwnerIds.has(String(id)) || dataAdmins.has(String(id));
 }
 
 /* --------------------------------------------
@@ -301,6 +304,7 @@ const PORTFOLIO_CARD_FEATURE = 'portfolio card';
 // The dashboard app is created up front (cheap: an Express app and a token map) and only listens
 // once the client is ready, so a port clash cannot take the bot down before it has logged in.
 const usageDashboard = createDashboard({
+  secure: usageConfig.dashboard.publicUrl.startsWith('https://'),
   reports: telemetryReports,
   telemetry,
   getBudget: getMonthlyCreditBudget,
@@ -311,38 +315,9 @@ const usageDashboard = createDashboard({
 let usageInsights = null; // created on clientReady, once there is a client to DM through
 
 /** Whether the dashboard is bound to every interface rather than loopback. */
-function usageDashboardOnLan() {
-  const { host } = usageConfig.dashboard;
-  return host === '0.0.0.0' || host === '::';
-}
-
-/**
- * The machine's LAN IPv4 address, for the sign-in link when the dashboard is
- * bound to every interface. Virtual adapters (WSL, Hyper-V, Docker, VPN
- * overlays) are passed over in favour of a real one, because a link to
- * 172.x from a Hyper-V switch helps nobody on the home network. Falls back to
- * loopback when nothing better exists.
- * @returns {string}
- */
-function lanAddress() {
-  const virtual = /vethernet|wsl|hyper-v|docker|vbox|virtualbox|vmware|vmnet|zerotier|tailscale|wireguard|tun|tap|loopback/i;
-  const candidates = [];
-  for (const [name, addresses] of Object.entries(os.networkInterfaces())) {
-    for (const address of addresses || []) {
-      if (address.family === 'IPv4' && !address.internal) {
-        candidates.push({ name, address: address.address, virtual: virtual.test(name) });
-      }
-    }
-  }
-  const preferred = candidates.find(c => !c.virtual) || candidates[0];
-  return preferred ? preferred.address : '127.0.0.1';
-}
-
-/** The URL the owner opens the dashboard at, as reached from their browser. */
 function usageDashboardUrl() {
   const { publicUrl, host, port } = usageConfig.dashboard;
-  if (publicUrl) return publicUrl;
-  return `http://${usageDashboardOnLan() ? lanAddress() : host}:${port}`;
+  return publicUrl || `http://${host === '::1' ? '[::1]' : host}:${port}`;
 }
 
 /** Whether /usage replies should carry chart images right now. */
@@ -5016,19 +4991,19 @@ client.on('clientReady', () => {
   client.application.fetch()
     .then(app => {
       const owners = new Set();
-      if (app.owner && app.owner.id) owners.add(String(app.owner.id));
-      if (app.owner && app.owner.members) {
-        for (const member of app.owner.members.values()) owners.add(String(member.id));
-      }
+      const owner = app.owner?.ownerId || app.owner?.id;
+      if (owner) owners.add(String(owner));
       applicationOwnerIds = owners;
       console.log(pc.green('Telemetry admins resolved: ') +
         pc.cyan(`${owners.size} owner(s), ${configuredAdmins.size} configured`));
     })
     .catch(logStartupFailure('resolve application owner'));
 
-  // The localhost dashboard. Loopback by default; in Docker the host is set to 0.0.0.0 and compose
-  // publishes the port to the host's loopback only, which keeps it owner-only either way.
-  if (usageConfig.dashboard.enabled) {
+  // Only permit non-loopback binds behind a configured HTTPS proxy.
+  const dash = usageConfig.dashboard;
+  const local = ['127.0.0.1','::1','localhost'].includes(dash.host);
+  const trustedProxy = process.env.TSUKIBOT_DASHBOARD_PROXY === 'true' && /^https:\/\//.test(dash.publicUrl);
+  if (dash.enabled && (local || trustedProxy) && (!dash.publicUrl || /^https:\/\//.test(dash.publicUrl))) {
     usageDashboard.start({ host: usageConfig.dashboard.host, port: usageConfig.dashboard.port })
       .then(() => console.log(pc.green('Usage dashboard listening at ') + pc.cyan(usageDashboardUrl()) +
         pc.green(' (run /usage dashboard for a sign-in link)')))
@@ -5428,6 +5403,10 @@ async function handleUsageCommand(interaction) {
   }
 
   const sub = interaction.options.getSubcommand();
+  if (['dashboard','export','prune','revoke','command','funnel','users','error-summary'].includes(sub) &&
+      !isDataAdmin(interaction.user.id)) {
+    return interaction.reply({ content: 'Raw usage data requires owner or data admin access.', flags: MessageFlags.Ephemeral });
+  }
   const state = usageStateFromOptions(interaction.options);
   const { days } = state;
 
@@ -5522,13 +5501,8 @@ async function handleUsageCommand(interaction) {
       const { token, expiresAt } = usageDashboard.mintToken(usageConfig.dashboard.tokenTtlHours * 3600000);
       const link = `${usageDashboardUrl()}/dash?token=${token}`;
       await interaction.editReply({
-        content: `Your dashboard sign-in link, valid until <t:${Math.floor(expiresAt / 1000)}:f>:\n${link}\n\n` +
-          'Opening it sets a session cookie and drops the token from the address bar. ' +
-          (usageConfig.dashboard.publicUrl
-            ? ''
-            : usageDashboardOnLan()
-              ? 'The dashboard is reachable from any device on the same network as the bot; the link carries its current LAN address.'
-              : 'The dashboard listens on loopback, so the link works from the machine the bot runs on (or through an SSH tunnel).')
+        flags: MessageFlags.SuppressEmbeds,
+        content: `Single-use dashboard link (expires <t:${Math.floor(expiresAt / 1000)}:R>):\n<${link}>\nUse /usage revoke to end all sessions.`
       });
       break;
     }
@@ -5650,6 +5624,9 @@ async function handleUsageComponent(interaction) {
         state.name = interaction.values && interaction.values[0];
       }
       if (!USAGE_REPORTS[report]) return false;
+      if (['command','users','funnel'].includes(report) && !isDataAdmin(interaction.user.id)) {
+        return interaction.reply({ content: 'Only data admins can view this report.', flags: MessageFlags.Ephemeral });
+      }
       // deferUpdate, so the existing message is edited in place rather than a new one posted.
       await interaction.deferUpdate();
       await telemetry.flush();

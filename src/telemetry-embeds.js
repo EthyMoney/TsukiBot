@@ -695,7 +695,7 @@ async function buildUsageCredits(days, timezone, { image = false, compare = fals
     compare ? telemetryReports.getApiCreditsMonthComparison() : null
   ]);
 
-  const embed = usageEmbed('CoinGecko credits', days, timezone);
+  const embed = usageEmbed('CoinGecko credits · estimated', days, timezone);
   const budget = getMonthlyCreditBudget();
 
   if (!totals || Number(totals.calls_total) === 0) {
@@ -711,7 +711,7 @@ async function buildUsageCredits(days, timezone, { image = false, compare = fals
 
   embed.setDescription(
     `**${render.compactNumber(monthToDate)}** of **${render.compactNumber(budget)}** ` +
-    `credits used this month (${render.percent(monthToDate, budget, 0)}).\n` +
+    `recorded request attempts this month (${render.percent(monthToDate, budget, 0)}).\n` +
     `At the last 24 hours' rate of **${render.compactNumber(perDay)}/day**, the month ends at ` +
     `**${render.compactNumber(projected)}** — ` +
     (withinQuota ? 'within budget. ✅' : '**over budget.** ⚠️') +
@@ -1047,8 +1047,8 @@ async function buildUsageFeatures(days, limit, { image = false } = {}) {
         ['Stale', render.compactNumber(schedules.stale)],
         [`Created (${days}d)`, render.compactNumber(activity.schedules_created)],
         [`Deleted (${days}d)`, render.compactNumber(activity.schedules_deleted)],
-        [`Posts run (${days}d)`, render.compactNumber(activity.posts_run)],
-        ['  failed', render.compactNumber(activity.posts_failed)]
+        [`Posts sent (${days}d)`, render.compactNumber(activity.posts_run)],
+        ['Failed attempts', render.compactNumber(activity.posts_failed)]
       ]))
     },
     {
