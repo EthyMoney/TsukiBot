@@ -3700,10 +3700,16 @@ function positiveNumber(value, fallback) {
 }
 
 const aiSettings = (keys && keys.ai) || {};
-const aiQuota = ai.createAiQuota({
+const aiBudget = require('./src/ai-budget');
+const aiLimits = {
   perUserDaily: positiveNumber(aiSettings.perUserDaily, 15),
-  dailyBudgetUsd: positiveNumber(aiSettings.dailyBudgetUsd, 10)
-});
+  dailyBudgetUsd: positiveNumber(aiSettings.dailyBudgetUsd, 10),
+  reserveUsd: positiveNumber(aiSettings.reserveUsd, 0.50)
+};
+function runAI(interaction, operation) {
+  const id = interaction?.user?.id;
+  return aiBudget.run(dbPool, aiLimits, id && !isBotAdmin(id) ? id : null, operation, ai.sumUsage);
+}
 
 const AI_EMBED_COLOR = '#9d8dff';
 
@@ -3719,7 +3725,7 @@ function getAnthropicClient() {
   }
   const Anthropic = require('@anthropic-ai/sdk');
   const AnthropicClient = Anthropic.default || Anthropic;
-  anthropicClient = new AnthropicClient({ apiKey: apiKey });
+  anthropicClient = new AnthropicClient({ apiKey, timeout: 60000, maxRetries: 1 });
   return anthropicClient;
 }
 
@@ -3739,16 +3745,6 @@ async function aiCommandReady(interaction, { needsMarketData = true } = {}) {
     await interaction.reply({ content: `I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`, flags: MessageFlags.Ephemeral });
     return false;
   }
-  const allowance = aiQuota.take(interaction.user.id, { exempt: isBotAdmin(interaction.user.id) });
-  if (!allowance.ok) {
-    await interaction.reply({
-      content: allowance.reason === 'user'
-        ? `You've used your ${aiQuota.limits.perUserDaily} AI answers for today. They reset at midnight UTC.`
-        : 'TsukiBot\'s AI features have reached their limit for today. They reset at midnight UTC.',
-      flags: MessageFlags.Ephemeral
-    });
-    return false;
-  }
   return true;
 }
 
@@ -3760,7 +3756,6 @@ async function aiCommandReady(interaction, { needsMarketData = true } = {}) {
  * @param {{userId?: string, guildId?: string, channelId?: string, durationMs?: number}} [context]
  */
 function recordAiCall(feature, usage, context = {}) {
-  aiQuota.spend(usage.costUsd);
   const tokensIn = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   console.log(pc.magenta(`AI ${feature}: `) + pc.cyan(`${tokensIn} tokens in, ${usage.outputTokens} out` +
     (usage.webSearches ? `, ${usage.webSearches} web searches` : '') + `, ~$${usage.costUsd.toFixed(4)}`) +
@@ -3793,6 +3788,7 @@ const AI_BUDGET_ERROR = 'AI_BUDGET';
 
 /** What to tell the user when an AI request fails. */
 function aiFailureMessage(err) {
+  if (err?.code === 'AI_LIMIT') return 'Your daily AI allowance is exhausted. It resets at midnight UTC.';
   if (err && err.code === AI_BUDGET_ERROR) {
     return 'TsukiBot\'s AI features have reached their limit for today. They reset at midnight UTC.';
   }
@@ -3808,7 +3804,7 @@ function aiFailureMessage(err) {
 }
 
 function logAiFailure(feature, err) {
-  console.log(pc.yellow(`AI ${feature} failed: `) + pc.cyan(err && err.message ? err.message : String(err)));
+  console.warn('AI request failed', feature, err.code || err.name);
 }
 
 /**
@@ -3918,12 +3914,9 @@ async function collectMarketSnapshot() {
 }
 
 async function generateBrief() {
-  if (!aiQuota.take(null).ok) {
-    throw Object.assign(new Error('the daily AI budget is used up'), { code: AI_BUDGET_ERROR });
-  }
   const startedAt = Date.now();
   const snapshot = await collectMarketSnapshot();
-  const result = await ai.writeMarketBrief(getAnthropicClient(), snapshot.text, { searchNews: ai.briefNeedsNews(snapshot.moves) });
+  const result = await runAI(null, () => ai.writeMarketBrief(getAnthropicClient(), snapshot.text, { searchNews: ai.briefNeedsNews(snapshot.moves) }));
   recordAiCall('brief', result.usage, { durationMs: Date.now() - startedAt });
   briefCache = { text: result.text, sources: result.sources, generatedAt: Date.now() };
   return { ...briefCache, cached: false };
@@ -3973,6 +3966,7 @@ async function getMarketBrief(interaction) {
     await interaction.editReply({ embeds: [buildBriefEmbed(brief)] });
   }
   catch (err) {
+    interaction.failure = err;
     logAiFailure('brief', err);
     await interaction.editReply(aiFailureMessage(err));
   }
@@ -4015,25 +4009,22 @@ async function explainCoinMove(interaction, coinInput) {
   try {
     const coin = await resolveCoin(coinInput);
     if (!coin) {
-      aiQuota.refund(interaction.user.id);
       await interaction.editReply(await coinNotFoundMessage(coinInput, { interaction, command: 'why' }));
       return;
     }
 
     let entry = whyCache.get(coin.id);
-    if (entry && Date.now() - entry.generatedAt < WHY_CACHE_MS) {
-      aiQuota.refund(interaction.user.id); // cached answers are free
-    }
-    else {
-      const result = await ai.explainMove(getAnthropicClient(), {
-        name: coin.name,
-        symbol: coin.symbol.toUpperCase(),
-        facts: coinFactsText(coinFacts(coin)),
-        marketFacts: await marketContextText()
+    if (!entry || Date.now() - entry.generatedAt >= WHY_CACHE_MS) {
+      entry = await aiBudget.shared('why:' + coin.id, async () => {
+        const result = await runAI(interaction, async () => ai.explainMove(getAnthropicClient(), {
+          name: coin.name, symbol: coin.symbol.toUpperCase(),
+          facts: coinFactsText(coinFacts(coin)), marketFacts: await marketContextText()
+        }));
+        recordAiCall('why', result.usage, aiContext(interaction, startedAt));
+        const value = { text: result.text, sources: result.sources, generatedAt: Date.now() };
+        cacheSet(whyCache, coin.id, value);
+        return value;
       });
-      recordAiCall('why', result.usage, aiContext(interaction, startedAt));
-      entry = { text: result.text, sources: result.sources, generatedAt: Date.now() };
-      cacheSet(whyCache, coin.id, entry);
     }
 
     const embed = new EmbedBuilder()
@@ -4048,7 +4039,7 @@ async function explainCoinMove(interaction, coinInput) {
     await interaction.editReply({ embeds: [embed] });
   }
   catch (err) {
-    aiQuota.refund(interaction.user.id);
+    interaction.failure = err;
     logAiFailure('why', err);
     await interaction.editReply(aiFailureMessage(err));
   }
@@ -4126,7 +4117,7 @@ async function answerAsk(interaction, rawQuestion) {
   const startedAt = Date.now();
   const question = rawQuestion.trim().slice(0, ASK_MAX_QUESTION_CHARS);
   try {
-    const result = await ai.answerQuestion(getAnthropicClient(), question, buildMarketTools(aiMarketDeps()));
+    const result = await runAI(interaction, () => ai.answerQuestion(getAnthropicClient(), question, buildMarketTools(aiMarketDeps())));
     recordAiCall('ask', result.usage, aiContext(interaction, startedAt));
 
     const embed = new EmbedBuilder()
@@ -4141,7 +4132,7 @@ async function answerAsk(interaction, rawQuestion) {
     await interaction.editReply({ embeds: [embed] });
   }
   catch (err) {
-    aiQuota.refund(interaction.user.id);
+    interaction.failure = err;
     logAiFailure('ask', err);
     await interaction.editReply(aiFailureMessage(err));
   }
@@ -4160,7 +4151,7 @@ async function answerAsk(interaction, rawQuestion) {
 async function translateMessage(interaction, text, targetLanguage) {
   const startedAt = Date.now();
   try {
-    const result = await ai.translateText(getAnthropicClient(), text, targetLanguage);
+    const result = await runAI(interaction, () => ai.translateText(getAnthropicClient(), text, targetLanguage));
     recordAiCall('translate', result.usage, aiContext(interaction, startedAt));
     const embed = new EmbedBuilder()
       .setDescription(result.translation.slice(0, 4000))
@@ -4169,7 +4160,7 @@ async function translateMessage(interaction, text, targetLanguage) {
     await interaction.editReply({ embeds: [embed] });
   }
   catch (err) {
-    aiQuota.refund(interaction.user.id);
+    interaction.failure = err;
     logAiFailure('translate', err);
     await interaction.editReply(aiFailureMessage(err));
   }
@@ -4227,7 +4218,7 @@ function matchGuess(guess, pool) {
  * @param {string} query
  * @returns {Promise<Array<{id: string, symbol: string, name: string, rank: number|null}>>}
  */
-async function suggestCoinsFor(query) {
+async function suggestCoinsFor(query, allowAI, interaction) {
   const key = coinSuggest.normalize(query);
   if (key.length < 2) return [];
   const cached = suggestionCache.get(key);
@@ -4238,10 +4229,10 @@ async function suggestCoinsFor(query) {
   // A close typo match is the answer already. Claude is for when there is none, or when a
   // description only produced loose matches.
   const worthAsking = suggestions.length === 0 || (coinSuggest.looksDescriptive(query) && suggestions[0].score > 1);
-  if (worthAsking && key.length >= 3 && getAnthropicClient() && aiQuota.take(null).ok) {
+  if (allowAI && aiSettings.coinSuggestions === true && worthAsking && key.length >= 3 && getAnthropicClient()) {
     try {
       const startedAt = Date.now();
-      const result = await ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100));
+      const result = await aiBudget.shared('guess:' + key, () => runAI(interaction, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100))));
       recordAiCall('coin-guess', result.usage, { durationMs: Date.now() - startedAt });
       const guessed = result.guesses.map(guess => matchGuess(guess, pool)).filter(Boolean);
       const seen = new Set();
@@ -4268,7 +4259,6 @@ function noteCoinMiss(interaction, command, query, suggestions) {
     guildId: interaction ? interaction.guildId : undefined,
     channelId: interaction ? interaction.channelId : undefined,
     params: {
-      query: String(query).slice(0, 100),
       suggested: suggestions.length ? suggestions.map(coin => coin.symbol.toUpperCase()).join(' ') : 'none'
     }
   });
@@ -4283,11 +4273,12 @@ function noteCoinMiss(interaction, command, query, suggestions) {
  * @returns {Promise<{text: string, stock: {symbol: string, name: string}|null}>}
  */
 async function coinNotFoundReply(query, { interaction = null, command }) {
+  const personalQuery = ['alert','portfolio','watchlist','tbpa'].includes(command);
   let [suggestions, stock] = await Promise.all([
-    suggestCoinsFor(query).catch(() => []),
-    stockHints.lookup(query)
+    suggestCoinsFor(query, !personalQuery, interaction).catch(() => []),
+    personalQuery ? null : stockHints.lookup(query)
   ]);
-  if (interaction) noteCoinMiss(interaction, command, query, suggestions);
+  if (interaction && !personalQuery) noteCoinMiss(interaction, command, query, suggestions);
   // A bare ticker that CoinGecko also knows as a coin's ticker was meant as the coin.
   const wanted = String(query).toUpperCase();
   if (stock && stock.byTicker && suggestions.some(coin => String(coin.symbol).toUpperCase() === wanted)) stock = null;
@@ -4365,27 +4356,25 @@ const alertContexts = new Map();
 async function alertContextFor(alert, price) {
   const client = getAnthropicClient();
   if (!client) return null;
-  const cached = alertContexts.get(alert.coin_id);
+  const key = alert.coin_id + ':' + price;
+  const cached = alertContexts.get(key);
   if (cached && Date.now() - cached.at < ALERT_CONTEXT_CACHE_MS) return cached;
-  if (!aiQuota.take(null).ok) return null;
 
   const startedAt = Date.now();
   const coin = findCachedCoinById(alert.coin_id);
-  const work = (async () => {
-    const result = await ai.writeAlertContext(client, {
+  const work = aiBudget.shared('alert:' + key, async () => {
+    const result = await runAI(null, async () => ai.writeAlertContext(client, {
       name: alert.coin_name,
       symbol: alert.symbol,
-      direction: alert.direction,
-      target: Number(alert.target_price),
       price,
       facts: coin ? coinFactsText(coinFacts(coin)) : `Price (USD): ${price}`,
       marketFacts: await marketContextText()
-    });
+    }));
     recordAiCall('alert-context', result.usage, { userId: alert.user_id, durationMs: Date.now() - startedAt });
     const entry = { text: result.text, sources: result.sources, at: Date.now() };
-    cacheSet(alertContexts, alert.coin_id, entry);
+    cacheSet(alertContexts, key, entry);
     return entry;
-  })();
+  });
   const timeout = new Promise(resolve => setTimeout(() => resolve(null), ALERT_CONTEXT_TIMEOUT_MS).unref());
   return Promise.race([work.catch(err => { logAiFailure('alert-context', err); return null; }), timeout]);
 }
@@ -4421,9 +4410,9 @@ function secretValues() {
 /** The AI summary a digest or error summary leads with, or null when AI is off or fails. */
 async function summarizeOwnerReport(kind, facts) {
   const client = getAnthropicClient();
-  if (!client || !aiQuota.take(null).ok) return null;
+  if (!client) return null;
   const startedAt = Date.now();
-  const result = await ai.summarizeReport(client, kind, redactSecrets(facts, secretValues()));
+  const result = await runAI(null, () => ai.summarizeReport(client, kind, redactSecrets(facts, secretValues())));
   recordAiCall(kind === 'errors' ? 'error-summary' : 'digest-summary', result.usage, { durationMs: Date.now() - startedAt });
   return result.text;
 }
@@ -5348,23 +5337,24 @@ async function handleChartExplain(interaction) {
 
   if (!await aiCommandReady(interaction, { needsMarketData: false })) return;
 
+  await interaction.deferReply(interaction.message.flags?.has(MessageFlags.Ephemeral) ? { flags: MessageFlags.Ephemeral } : {});
   chartExplanations.set(attachment.id, { pending: true });
-  await interaction.deferReply();
   const startedAt = Date.now();
   try {
     const image = await fetchChartImage(attachment);
-    const { pairToken, studies } = chartAi.parseChartQuery(decoded.baseQuery);
+    const { pairToken, exchange, studies } = chartAi.parseChartQuery(decoded.baseQuery);
     const interval = chartAi.intervalInfo(decoded.intervalCode);
-    const candles = await chartCandleStats(pairToken, interval, decoded.baseQuery.split(' ').includes('wide'));
-    const label = candles ? candles.symbol : pairToken.toUpperCase();
+    const candles = exchange === 'binance' && !pairToken.includes('.') ?
+      await chartCandleStats(pairToken, interval, decoded.baseQuery.split(' ').includes('wide')) : null;
+    const label = (exchange ? exchange + ':' : '') + pairToken.toUpperCase();
 
-    const result = await ai.explainChart(getAnthropicClient(), {
+    const result = await runAI(interaction, () => ai.explainChart(getAnthropicClient(), {
       image,
       label,
       interval: interval.label,
       studies,
       candleStats: candles ? candles.text : null
-    });
+    }));
     recordAiCall('chart-explain', result.usage, aiContext(interaction, startedAt));
 
     const embed = new EmbedBuilder()
@@ -5380,7 +5370,7 @@ async function handleChartExplain(interaction) {
   }
   catch (err) {
     chartExplanations.delete(attachment.id);
-    aiQuota.refund(interaction.user.id);
+    interaction.failure = err;
     logAiFailure('chart-explain', err);
     await interaction.editReply(aiFailureMessage(err)).catch(() => { });
   }
