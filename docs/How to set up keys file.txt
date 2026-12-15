@@ -1,4 +1,5 @@
-Create common/keys.api, or set TSUKIBOT_KEYS_FILE to another JSON path.
+Create a file named keys.api in the common folder. Put the following structure in that file:
+If you keep it somewhere else, set TSUKIBOT_KEYS_FILE to the path of that JSON file.
 Only the selected Discord token, database host and password are required.
 Set dbUser or TSUKIBOT_DB_USER to the database login. The Compose setup
 selects tsuki_runtime automatically. Keep secrets outside version control.
@@ -110,10 +111,14 @@ BOT ADMINS (optional)
 
   "botAdmins": ["123456789012345678", "234567890123456789"]
 
-The application owner or team owner gets full access. botAdmins may run
+Who may run /usage, the usage telemetry reports. These reports span every server
+the bot is in. You do not need to set this. On startup the bot asks Discord who
+owns the application and grants full access to that account (or the team owner
+for a team-owned app). Users listed in botAdmins may run
 aggregate /usage reports. Add "dataAdmins": ["123456789012345678"] only
 for people authorized to read individual activity, sign in to the dashboard,
-export data and prune events. Use Discord user IDs as strings.
+export data and prune events. Both lists are arrays of user ID strings.
+Turn on Developer Mode in Discord to copy a user ID.
 
 
 OWNER GUILD (required for /usage)
@@ -236,7 +241,15 @@ use Claude through the "anthropic" key. Two limits keep the spend predictable:
   "ai": { "perUserDaily": 15, "dailyBudgetUsd": 10, "reserveUsd": 0.5,
           "alertContext": false, "coinSuggestions": false }
 
-Uncached AI work reserves an estimated cost in PostgreSQL before the request.
+"perUserDaily"   -> how many AI requests one person can make per UTC day.
+"dailyBudgetUsd" -> the daily spending limit shared by all AI features.
+"reserveUsd"     -> how much to set aside for each request until we know its cost.
+"alertContext"   -> add a line of market news to a delivered alert.
+"coinSuggestions" -> allow AI to suggest matches for public coin lookups.
+
+The values above are the defaults. Answers served from cache are free and count
+against neither limit. Uncached AI work reserves an estimated cost in
+PostgreSQL before the request.
 Reported usage replaces the reservation. Missing usage can leave it outstanding
 through midnight UTC. Concurrent requests share this estimate across restarts.
 It can differ from billed costs. Set provider spending controls separately.

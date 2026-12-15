@@ -19,7 +19,9 @@ Use `/invite` to generate a link for the running bot. Allow View Channel, Send M
 Get CoinGecko prices for one or more coins. This is the fastest and most commonly used price command, and it supports thousands of coins listed on CoinGecko plus tokens tracked by CoinGecko Onchain. Provide tickers, full names, or one token contract address.
 + `coins` *(required)* — space-separated tickers or names, e.g. `btc eth glm` or `bitcoin`, or one contract address, e.g. `0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2`
 
-Choose an autocomplete result or use `id:bitcoin` to disambiguate. For contracts choose `network:base` or another network ID. Without one, the bot uses the most liquid matching pool. Typo suggestions use a local list. Some hosts opt into Anthropic suggestions on public coin searches.
+If a coin can't be found, the bot suggests what you probably meant, e.g. `etherium` → **Ethereum (ETH)**. Typos are matched locally. If the bot owner has enabled AI suggestions for public searches, you can even try a description like "the dog coin with a hat".
+
+Several coins can share a ticker. Choose an autocomplete result or use `id:bitcoin` to pick the one you meant. For contracts choose `network:base` or another network ID. Without one, the bot uses the most liquid matching pool.
 
 ### `/price <exchange> <coin> [vs]`
 Get a real-time price for a coin directly from a specific exchange.
@@ -67,7 +69,9 @@ Supported options inside the query:
 + **Exchanges:** binance, bitstamp, bitbay, bitfinex, bittrex, bybit, coinbase, gemini, hitbtc, kraken, kucoin, okcoin, okex, poloniex
 + **Other options:** `wide` (widens the image to show more history), plus a couple of fun easter eggs — try `bera`, `blul`, or `crab`.
 
-Use `private:true` to keep the chart and controls private. Public charts share a timeframe across viewers. When configured, **Explain this chart** sends the image to Anthropic. Supplemental candles require a matching Binance spot chart.
+Under each chart are buttons to switch timeframe, and an **Explain this chart** button. Use `private:true` to keep the chart and controls private. Public charts share a timeframe across viewers.
+
+When configured, **Explain this chart** sends the image to Anthropic. It posts a plain-language reading of the chart below it, including the trend, levels where price has bounced or stalled, and what any indicators on it are saying. Exact figures come from the same pair's candles on a matching Binance spot chart.
 
 <br>
 
@@ -153,6 +157,8 @@ Remove one or more coins from your personal price array.
 <br>
 
 ## Price Alerts
+Get a direct message when a coin reaches a price you pick. Everything here is private to you.
+
 Alerts use sampled prices, typically every 30 minutes. A move between samples can be missed. Stale quotes pause evaluation. One-time alerts move into private delivery history when triggered.
 
 ### `/alert add <coin> <price> [repeat] [fast]`
@@ -176,15 +182,22 @@ Remove one of your alerts.
 Track how much of each coin you hold and what it is worth. Only you can see these replies.
 
 ### `/portfolio show`
-See how many holdings have recent prices. Missing prices are excluded from the priced subtotal. Changes reflect today's quantities at earlier prices.
+Show your holdings, each one's share of the book, and your total value with its 24h change. If some prices are missing or stale, you'll see a subtotal and how many holdings it covers. Changes reflect today's quantities at earlier prices.
 
 ### `/portfolio set <coin> <amount> [cost]`
-Set the amount and optional average purchase cost in USD per unit. Leaving cost blank preserves it. Use `/portfolio remove` even for a delisted coin, or set amount to zero. Download your prices, coverage and unrealized gains with `/portfolio export`.
+Set how much of a coin you hold. Setting the amount to `0` removes it.
 + `coin` *(required)* — coin ticker or name.
 + `amount` *(required)* — how much you hold, e.g. `2.5`.
++ `cost` *(optional)* — average purchase cost in USD per unit. Leave it blank to keep your previous cost.
+
+### `/portfolio remove <coin>`
+Remove a holding, even if the coin has been delisted.
+
+### `/portfolio export`
+Download your holdings, prices and unrealized gains as a private CSV file.
 
 ### `/portfolio clear`
-Confirm within one minute. If your holdings change, review them again.
+Remove every holding. Confirm within one minute. If your holdings change, review them again.
 
 <br>
 
