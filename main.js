@@ -5738,15 +5738,11 @@ function clearReadyWatchdog() {
   if (readyWatchdog) { clearTimeout(readyWatchdog); readyWatchdog = null; }
 }
 
-// 'ready' is the discord.js v14 name and 'clientReady' is the v15 one. Listening for both keeps this
-// working across that upgrade; whichever does not exist simply never fires.
-for (const readyEvent of ['ready', 'clientReady']) {
-  client.once(readyEvent, () => {
-    if (isReady) return; // v14.27 emits both names, so only announce the first one
-    clearReadyWatchdog();
-    console.log(pc.green(pc.bold('Connected to Discord as ' + ((client.user && client.user.tag) || 'unknown') + '.')));
-  });
-}
+client.once('clientReady', () => {
+  if (isReady) return;
+  clearReadyWatchdog();
+  console.log(pc.green(pc.bold('Connected to Discord as ' + ((client.user && client.user.tag) || 'unknown') + '.')));
+});
 
 // An invalidated session cannot be resumed. A fresh process is the only recovery.
 client.on('invalidated', () => {
