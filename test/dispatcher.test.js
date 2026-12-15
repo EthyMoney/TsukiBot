@@ -1,0 +1,364 @@
+'use strict';
+const test = require('node:test'),
+  assert = require('node:assert/strict');
+const root = require('node:path').resolve(__dirname, '..');
+const load = require('node:module').createRequire(root + '/main.js');
+test('every registered slash path finishes its response with external services offline', async (t) => {
+  const fs = require('fs'),
+    vm = require('node:vm'),
+    djs = require('discord.js'),
+    discordCommands = load('./deploy-commands').commands;
+  const { EventEmitter } = require('events');
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+  let main,
+    current = '';
+  const logs = [];
+  let publicSends = 0;
+  const user = {
+    id: '11',
+    username: 'demo',
+    displayAvatarURL: () => 'https://example.org/photo.png',
+    send: async () => {
+      throw Object.assign(Error('DM unavailable'), { code: 50007 });
+    }
+  };
+  const channel = {
+    id: '22',
+    guildId: '33',
+    name: 'test',
+    isTextBased: () => true,
+    permissionsFor: () => ({ has: () => true }),
+    send: async () => {
+      publicSends++;
+    }
+  };
+  const guild = { id: '33', name: 'Test', members: { me: {} }, client: { users: { fetch: async () => user } } };
+  const events = [];
+
+  class Client extends EventEmitter {
+    constructor() {
+      super();
+      main = this;
+      this.user = user;
+      this.guilds = { cache: new djs.Collection() };
+      this.users = { fetch: async () => user };
+      this.channels = { fetch: async () => channel };
+      this.uptime = 100000;
+    }
+    isReady() {
+      return true;
+    }
+    login() {
+      return new Promise(() => {});
+    }
+  }
+  class Api {
+    quote(symbol, cb) {
+      cb(null, { c: 120, o: 100 });
+    }
+    symbolSearch(q, cb) {
+      cb(null, { result: [] });
+    }
+  }
+  class Exchange {
+    async fetchTicker() {
+      return { last: 5, open: 2, percentage: 1, info: { dailyChange: '.01', priceChangePercent: 1, o: 2 } };
+    }
+    async fetchFundingRate() {
+      return { fundingRate: 0.02, interval: '8h' };
+    }
+  }
+  let mem = {
+    './common/keys.api': JSON.stringify({
+      token: 'fake',
+      tsukibot: 'fake',
+      dbAddress: 'invalid',
+      dataAdmins: ['11'],
+      usage: { dashboard: { enabled: false }, images: false },
+      coinalyze: 'fake'
+    }),
+    './common/metadata.json': '{bad',
+    './common/coinsCG.json': '[]'
+  };
+  const readfile = {
+    mkdirSync() {},
+    renameSync(p, q) { mem[q] = mem[p]; delete mem[p]; },
+    appendFileSync: (p, x) => (mem[p] = (mem[p] || '') + x),
+    readFileSync: (p) => {
+      if (p === require('node:path').join(root,'src','schema.sql')) return fs.readFileSync(p,'utf8');
+      if (!mem[p]) throw Error('no file');
+      return mem[p];
+    },
+    existsSync: (p) => !!mem[p],
+    promises: { writeFile: async (p, s) => (mem[p] = s), rename: async (p, q) => (mem[q] = mem[p]) }
+  };
+  const pool = await require('../test-support/database')();
+  t.after(() => pool.end());
+  const telemetry = {
+    ...load('./src/telemetry'),
+    init: load('./src/telemetry').init,
+    recordCommand(i, r) {
+      events.push({ c: i.commandName, ok: r.outcome || 'ok', ms: r.durationMs, error: r.error });
+    },
+    recordSystemEvent() {},
+    flush: async () => 0
+  };
+  const express = () => ({ get() {}, use() {}, listen() {} });
+  express.static = () => {};
+  const fake = {
+    './src/dispatcher': {
+      ...load('./src/dispatcher'),
+      dispatch: (i, d) => load('./src/dispatcher').dispatch(i, { ...d, log: (...m) => logs.push(m.join(' ')) })
+    },
+    './src/util/ethereum': { hasKeccak: false },
+    pg: {
+      Pool: class {
+        constructor() {
+          return pool;
+        }
+      }
+    },
+    'node:process': {
+      argv: [],
+      env: { TSUKIBOT_FAST_ALERT_REQUESTS: '1' },
+      cwd: () => process.cwd(),
+      on: () => {},
+      platform: 'win32',
+      exit: (c) => {
+        throw Error('exit ' + c);
+      }
+    },
+    fs: readfile,
+    express: express,
+    'node-schedule': { scheduleJob: () => {} },
+    'discord.js': { ...djs, Client, ShardClientUtil: class {} },
+    ccxt: new Proxy({}, { get: () => Exchange }),
+    'topgg-autoposter': {},
+    finnhub: { DefaultApi: Api },
+    'puppeteer-cluster': {
+      Cluster: {
+        launch: async () => {
+          throw Error('disabled for review');
+        }
+      }
+    },
+    './src/telemetry': telemetry
+  };
+  const liveAlertCalls = [];
+  const mockFetch = async (url) => {
+    if (url.includes('/simple/price?')) liveAlertCalls.push(url);
+    await tick(6);
+    return { ok: false, status: 503, json: async () => ({}) };
+  };
+  const coin = (id, symbol, market_cap_rank, current_price) => ({
+    id,
+    name: id,
+    symbol,
+    current_price,
+    market_cap_rank,
+    image: 'https://example.org/logo.png',
+    price_change_percentage_24h: 1,
+    price_change_percentage_24h_in_currency: 1,
+    market_cap: 5000,
+    total_volume: 50000,
+    ath: 500,
+    atl: 10,
+    ath_change_percentage: -2,
+    atl_change_percentage: 50
+  });
+  const coins = [coin('bitcoin', 'btc', 1, 100000), coin('ethereum', 'eth', 2, 3100)];
+  const seed =
+    ';cgArrayDictParsed=coins;cgArrayDict={BTC:coins[0],ETH:coins[1]};forexRates={USD:1};cacheUpdateRunning=false;cacheUpdatedAt=Date.now();refreshIndex();cluster=null;';
+  const ctx = {
+    console: {
+      warn() {},
+      log(...m) {
+        logs.push(m.join(' '));
+      },
+      error(...m) {
+        logs.push(m.join(' '));
+      }
+    },
+    fetch: mockFetch,
+    coins,
+    require: (p) => fake[p] || load(p),
+    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+    clearTimeout,
+    setInterval,
+    Buffer,
+    URL,
+    URLSearchParams,
+    Date,
+    performance,
+    AbortSignal,
+    __dirname: root
+  };
+  vm.runInNewContext(fs.readFileSync(root + '/main.js', 'utf8') + seed, ctx, { filename: 'main.js' });
+  await tick(10);
+  vm.runInNewContext(
+    'usageInsights=createInsights({reports:telemetryReports,telemetry,send:async()=>{},getBudget:()=>0,config:{}})',
+    ctx
+  );
+  assert.equal(vm.runInNewContext('metadata.data.length',ctx),0);
+  assert.ok(Object.keys(mem).some(p => p.includes('metadata.json.bad-')));
+  await vm.runInNewContext('prepareStorage()',ctx);
+  assert.equal(vm.runInNewContext('dbReady',ctx),true,logs.join(' '));
+  const handle = main.listeners('interactionCreate')[0];
+  for (const c of [...discordCommands, { name: 'mc', options: [] }]) {
+    for (const sub of c.options?.[0]?.type === 1
+      ? c.options.map((a) => a.name).sort((a, b) => Number(a === 'remove') - Number(b === 'remove'))
+      : ['']) {
+      current = c.name + ' ' + sub;
+      const sent = [];
+      const args = {
+        query: c.name === 'eth' ? '0x' + '0'.repeat(40) : 'btc',
+        coin: 'btc',
+        coins: 'btc eth',
+        coin1: 'btc',
+        coin2: 'eth',
+        symbol: 'TEST',
+        from: 'btc',
+        to: c.name === 'translate' ? 'English' : 'usd',
+        exchange: 'poloniex',
+        text: 'hello',
+        command: 'cg',
+        channel,
+        every: 'daily',
+        at: '12:45',
+        timezone: 'America/Chicago',
+        amount: 2.5,
+        price: 90000,
+        cost: 10000,
+        minutes: 15,
+        id: 1,
+        name: 'demo',
+        link: 'https://example.org/a.png'
+      };
+      if (c.name === 'usage') {
+        Object.assign(args, { name: 'cg', keep_days: 30, command: null });
+      }
+      if (c.name === 'mc' && !c.options.length) args.coin = null;
+      const get = (n) => args[n] ?? null;
+      const options = {
+        data: [],
+        getSubcommand: () => sub,
+        getString: get,
+        getUser: get,
+        getInteger: get,
+        getNumber: get,
+        getChannel: get,
+        getBoolean: get
+      };
+      if (c.name === 'cg') args.coins = Array(100).fill('btc').join(' ');
+      if (c.name === 'ask' || c.name === 'translate') args.text = args.question = 'sensitive-test-message';
+      const i = {
+        commandName: c.name,
+        options,
+        guild,
+        guildId: guild.id,
+        channelId: channel.id,
+        memberPermissions: { has: () => true },
+        user,
+        client: main,
+        createdTimestamp: Date.now(),
+        isAutocomplete: () => false,
+        isButton: () => false,
+        isStringSelectMenu: () => false,
+        isChatInputCommand: () => true,
+        deferReply: async function (p) {
+          assert.ok(!this.deferred && !this.replied);
+          this.deferred = true;
+          this.flags = p?.flags;
+        },
+        reply: async function (p) {
+          assert.ok(!this.deferred && !this.replied);
+          this.replied = true;
+          sent.push(p);
+        },
+        editReply: async function (p) {
+          assert.ok(this.deferred || this.replied);
+          this.replied = true;
+          sent.push(p);
+        },
+        followUp: async (p) => sent.push(p)
+      };
+      await handle(i);
+      if (c.name === 'eth') assert.match(sent[0].content || sent[0], /Keccak-256/);
+      if (c.name === 'cg') {
+        assert.ok(sent.length > 1);
+        assert.equal(
+          sent
+            .map((p) => p.content || p)
+            .join('')
+            .split('**BTC**').length - 1,
+          100
+        );
+      }
+      if (c.name === 'schedule' && sub === 'create')
+        assert.equal(
+          (await pool.query('SELECT zone FROM tsukibot.scheduled_posts')).rows[0]?.zone,
+          'America/Chicago'
+        );
+      if (c.name === 'portfolio' && sub === 'export')
+        assert.ok(sent[0].files[0].attachment.toString().includes('bitcoin'));
+      if (c.name === 'usage' && sub === 'health') assert.match(sent[0].content || sent[0], /pending deliveries/);
+      assert.ok(sent.length, current + ' did not respond');
+      if (['portfolio', 'watchlist', 'schedule', 'privacy', 'alert'].includes(c.name))
+        assert.equal(i.flags, 64, current);
+      for (const p of sent) {
+        const msg = (typeof p === 'string' ? p : p.content) || '';
+        assert.ok(msg.length <= 2000, current);
+        if (msg.includes('Unable to complete /')) {
+          assert.ok(['cc', 'fg', 'trending', 'mc', 'hmap'].includes(c.name), current + ' ' + events.at(-1)?.error);
+          assert.equal(events.at(-1).ok, 'error');
+        }
+      }
+    }
+  }
+  assert.ok(events.length >= 75);
+  assert.ok(!logs.join().includes('sensitive-test-message'));
+  const run = (source) => vm.runInNewContext(source, ctx);
+  await assert.rejects(run('sendUsageReport({})'), /No owner/);
+  assert.equal(run("getCoinSuggestions('btc')[0].value"), 'id:bitcoin');
+  await pool.query(
+    "INSERT INTO tsukibot.pricealerts(user_id,coin_id,symbol,coin_name,target_price,direction) VALUES ('11','bitcoin','BTC','Bitcoin',1,'above')"
+  );
+  run('cacheUpdatedAt=1');
+  await run('checkPriceAlerts()');
+  assert.equal((await pool.query('SELECT * FROM tsukibot.pricealerts')).rows.length, 1);
+  run('cacheUpdatedAt=Date.now()');
+  await run('checkPriceAlerts()');
+  assert.equal(
+    (await pool.query("SELECT state FROM tsukibot.deliveries WHERE kind='alert'")).rows[0].state,
+    'failed'
+  );
+  assert.equal(publicSends, 0);
+  await t.test('fast alerts require opt-in and stop spending at the UTC limit, including on HTTP failures', async () => {
+    assert.equal(liveAlertCalls.length, 0);
+    await pool.query(`INSERT INTO tsukibot.pricealerts(user_id,coin_id,symbol,coin_name,target_price,direction,fast)
+      VALUES ('11','bitcoin','BTC','Bitcoin',200000,'above',true),
+             ('11','ethereum','ETH','Ethereum',5000,'above',false)`);
+    await run('checkPriceAlerts()');
+    await run('checkPriceAlerts()');
+    assert.equal(liveAlertCalls.length, 1);
+    assert.equal(new URL(liveAlertCalls[0]).searchParams.get('ids'),'bitcoin');
+  });
+  channel.guild = guild;
+  channel.send = async () => {
+    throw Error('send failed');
+  };
+  ctx.post = { channel_id: '22', guild_id: '33', command: 'cg', args: 'id:bitcoin' };
+  await assert.rejects(run('runScheduledPost(post)'), /send failed/);
+  assert.equal(run("getCoinSuggestions('bitcoin')[0].value"), 'id:bitcoin');
+  await t.test('only the latest of rapid chart changes edits a shared message', async () => {
+    const updates = [];
+    ctx.mockChart = { message: {id:'shared'}, user, editReply: async p => updates.push(p) };
+    ctx.renderer = { async execute(data) {
+      await tick(5);
+      await data.interaction.editReply(data.activeInterval);
+    } };
+    run('cluster=renderer');
+    await Promise.all(['1h','4h','1d'].map(frame=>run("renderChart(mockChart,'btcusdt','"+frame+"')")));
+    assert.deepEqual(updates,['1d']);
+  });
+});
