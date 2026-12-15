@@ -6,13 +6,10 @@
 #  Build:  docker compose build
 #  Run:    docker compose up -d          (see docker-compose.yml)
 #
-#  Node 22 is the lowest line package.json's engines field allows
-#  ("^22.22.2 || ^24.15.0 || >=26.0.0"), so the node:22 tag must resolve to
-#  22.22.2 or newer. Bookworm (Debian 12) is the distro the author's
-#  docs/puppeteer-debian-deps.txt was written against, and it is where
-#  /usr/bin/chromium comes from.
+#  Track Node 26 LTS for native Ethereum Keccak-256.
+#  Bookworm supplies the Chromium dependencies listed below.
 # ---------------------------------------------------------------------------
-FROM node:22-bookworm-slim
+FROM node:26-bookworm-slim
 
 # ---------------------------------------------------------------------------
 #  Chromium
