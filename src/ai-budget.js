@@ -1,7 +1,18 @@
+/* ------------------------------------------------------------------------
+ *
+ *                       TsukiBot - src/ai-budget.js
+ *
+ * One answer can take several calls to Claude. Count the request once for
+ * the user's allowance, but include every reported call in its cost.
+ *
+ * ------------------------------------------------------------------------ */
+
 'use strict';
 
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { transaction } = require('./jobs');
+// Each concurrent answer gets its own list. A tool call or continuation can report usage
+// before a later step fails, in which case there won't be a final answer to read it from.
 const observations = new AsyncLocalStorage();
 
 function observe(usage) {
@@ -13,6 +24,8 @@ function observe(usage) {
 async function run(pool, limits, owner, operation, sumUsage) {
   const { dailyBudgetUsd, perUserDaily, reserveUsd } = limits;
   const amount = Math.min(reserveUsd, dailyBudgetUsd);
+  // Check the remaining budget and reserve a place under the same lock across all workers.
+  // Admins and shared background jobs have no owner here, but still count towards spend.
   const id = await transaction(pool, 'ai-budget', async (db) => {
     const {
       rows: [usage]
@@ -40,6 +53,7 @@ async function run(pool, limits, owner, operation, sumUsage) {
     result = await observations.run(usages, operation);
     return result;
   } finally {
+    // The returned total already includes the observed calls. Adding both would bill them twice.
     const cost = usages.length ? sumUsage(usages).costUsd : result?.usage?.costUsd;
     if (Number.isFinite(cost) && cost >= 0) {
       await pool.query('UPDATE tsukibot.ai_usage SET estimate=$2,settled=true WHERE id=$1', [id, cost]);
@@ -47,6 +61,8 @@ async function run(pool, limits, owner, operation, sumUsage) {
   }
 }
 
+// If two people ask about the same price move at once, share the work in this process.
+// Drop the promise on success or failure so a rejected request can't poison the next one.
 const inFlight = new Map();
 function shared(key, operation) {
   if (!inFlight.has(key)) {

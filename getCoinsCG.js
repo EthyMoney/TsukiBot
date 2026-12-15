@@ -42,6 +42,8 @@ var update = async (apiConfig, fetchImpl = fetch) => {
     // undefined, and JSON.stringify(undefined) returns undefined, which makes writeFileSync throw.
     return false;
   }
+  // Write the identification JSON to file
+  // Keep the last good list available to autocomplete until the whole replacement is ready.
   const file = './common/coinsCG.json';
   const temp = file + '.' + process.pid + '.tmp';
   await fs.promises.writeFile(temp, JSON.stringify(data));

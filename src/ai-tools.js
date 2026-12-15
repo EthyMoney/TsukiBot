@@ -155,6 +155,8 @@ async function convertAmount({ amount, from, to }, deps) {
       return { kind: 'fiat', code: upper, usd_price: 1 / rates[upper] };
     }
     if (/^fiat:/i.test(code)) return { error: 'Unavailable fiat currency' };
+    // A coin can be listed but have no usable cached price (de-listed or inactive listings carry
+    // a null current_price). Report that instead of computing with NaN.
     const coin = await deps.resolveCoin(code);
     if (coin && deps.isFresh && !deps.isFresh(coin)) return { error: 'Conversion paused until market prices refresh.' };
     if (!coin || coin.current_price == null) return { error: `no price found for "${code}"` };

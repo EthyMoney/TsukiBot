@@ -3,6 +3,10 @@ const test = require('node:test'),
   assert = require('node:assert/strict');
 const root = require('node:path').resolve(__dirname, '..');
 const load = require('node:module').createRequire(root + '/main.js');
+
+// Load the real interaction listener with fake Discord and provider clients. This checks
+// the path from registered options to a finished reply, including provider failures.
+// The prices and messages here are fixtures. No Discord credentials are needed.
 test('every registered slash path finishes its response with external services offline', async (t) => {
   const fs = require('fs'),
     vm = require('node:vm'),
@@ -167,6 +171,8 @@ test('every registered slash path finishes its response with external services o
     atl_change_percentage: 50
   });
   const coins = [coin('bitcoin', 'btc', 1, 100000), coin('ethereum', 'eth', 2, 3100)];
+  // Keep the startup code and cache variables in the same VM as the listener. Inject
+  // a ready market snapshot there so no command has to wait for a real cache refresh.
   const seed =
     ';cgArrayDictParsed=coins;cgArrayDict={BTC:coins[0],ETH:coins[1]};forexRates={USD:1};cacheUpdateRunning=false;cacheUpdatedAt=Date.now();refreshIndex();cluster=null;';
   const ctx = {

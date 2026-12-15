@@ -32,15 +32,15 @@
 //       IMPORTANT STEPS FOR FIRST RUN
 // -------------------------------------------
 
-// 1. Make sure you have node.js and npm installed and ready to use. Node version 22.x or newer is required.
+// 1. Make sure you have node.js and npm installed and ready to use. Node version 26.13.0 or newer is required.
 // 2. Open a terminal in the project directory and run the command "npm ci" to install all required dependencies.
 // 3. Create a keys.api file in the common folder to include all of your own keys, tokens, and passwords that are needed for normal operation of all services.
 //    You can find the template keys.api file to reference in the "How to set up keys file" text file within the docs folder. Just fill in the blanks!
-//    Every key can also be supplied as an environment variable instead (see applyEnvironmentOverrides below), which is how the Docker setup avoids a keys file.
+//    For environment variables see applyEnvironmentOverrides below. Docker mounts keys.api as a read-only secret.
 // 4. Chromium is located automatically: the bundled one everywhere, /usr/bin/chromium on Linux. Set CHROME_PATH if yours is somewhere else.
 //    No source editing needed. The Chromium sandbox stays on; only set CHROME_NO_SANDBOX=true if your host genuinely cannot run it.
-// 5. Set up your PostgreSQL database according to the schema defined in the docs folder. The alerts, holdings, and scheduled_posts
-//    tables create themselves on first start, so only tsukibot.profiles needs to come from the schema file.
+// 5. Set up your PostgreSQL database according to the instructions in docs/testing.md. With a restricted login,
+//    apply the schema as the database owner first. Docker takes care of this on a fresh volume.
 // 6. Register the slash commands once with "npm run deploy" (this talks to Discord, so only run it when your commands change).
 // 7. You are now ready to start the bot! Go ahead and run this file to start up. EX: "node main.js"
 //    If you have any questions or issues, feel free to contact me in the support discord server and I'll try to help you out. Link: https://discordapp.com/invite/VWNUbR5
@@ -80,6 +80,8 @@ const pc = require('picocolors');
 
 // Read in and initialize all files
 let keys, metadata, tagsJSON;
+// Keep the snapshot timestamp separate from the time we loaded it off disk. Commands can
+// show how old a quote is even when the last refresh failed and we kept the previous cache.
 let cacheUpdatedAt = 0, cmcUpdatedAt = 0, lastJobScan = 0, lastOwnerDM = 0, assetIndex;
 let dbReady = false;
 const maxQuoteAge = Math.max(60000,Number(process.env.MAX_QUOTE_AGE_MS) || 60 * 60000);
@@ -283,7 +285,8 @@ function resolveUsageConfig(source) {
 const usageConfig = resolveUsageConfig(keys);
 setMonthlyCreditBudget(usageConfig.creditBudget);
 
-// Feature alerts also track periodic renderer self-tests.
+// Per-feature failure alerts. Dev mode logs instead of DMing anyone. The periodic renderer
+// self-test also catches failures when no one is asking the bot for charts.
 const { createFeatureHealth } = require('./src/feature-health');
 const stockHint = require('./src/stock-hint');
 const featureHealth = createFeatureHealth({
@@ -314,7 +317,7 @@ const usageDashboard = createDashboard({
 });
 let usageInsights = null; // created on clientReady, once there is a client to DM through
 
-/** Whether the dashboard is bound to every interface rather than loopback. */
+/** The URL the owner opens the dashboard at, as reached from their browser. */
 function usageDashboardUrl() {
   const { publicUrl, host, port } = usageConfig.dashboard;
   return publicUrl || `http://${host === '::1' ? '[::1]' : host}:${port}`;
@@ -407,6 +410,7 @@ const {
   abbreviateNumber, chunkString, formatUsd, formatUsdAmount, numberWithCommas, sleep, trimDecimalPlaces
 } = require('./src/util/format');
 
+// ENS lookups, hex quantities and address checks, in place of web3.js (archived upstream).
 const { getEnsOwner, resolveEns, hexToNumber, isAddress, hasKeccak } = require('./src/util/ethereum');
 if (!hasKeccak) {
   console.warn('ETH address and ENS lookups disabled. This Node build lacks keccak-256. Install the official Node 26 LTS build.');
@@ -419,7 +423,9 @@ const chartAi = require('./src/ai-chart');
 const coinSuggest = require('./src/coin-suggest');
 const { redactSecrets, summarizeLogTail } = require('./src/error-log');
 
-// Donation and footer stuff
+// Send Coin360 coins heatmap
+// Both /hmap and scheduled posts use this file. A failed capture can leave yesterday's
+// image on disk, so check its age before offering it as a current snapshot.
 function heatmapFile() {
   const file = 'chartscreens/generated-charts/hmap.png';
   if (!fs.existsSync(file) || Date.now() - fs.statSync(file).mtimeMs > maxQuoteAge) throw new Error('No fresh heatmap');
@@ -477,11 +483,15 @@ if (!devMode) {
 
 async function sendRows(channel, header, rows) {
   if (!rows.length) throw new Error('No rows to send');
+  // Await each page in order. The scheduled-post runner needs to see a failed send
+  // so it can retry the delivery instead of counting a partial post as a success.
   for (const page of market.quotePages(header, rows)) await channel.send(page);
 }
 
+// Function for CoinMarketCap prices
 async function getPriceCMC(coins, channel) {
   if (!cmcArrayDict.BTC) return channel.fail('CoinMarketCap data is unavailable. Try /cg instead.');
+  // CMC nests its 24h change under quote.USD. Reading it off the top level produced NaN.
   return sendRows(channel, '**CoinMarketCap · USD · 24h** ' + (Date.now() - cmcUpdatedAt > maxQuoteAge ? '⚠ stale · ' : '') + relativeTime(cmcUpdatedAt), coins.map(symbol => {
     const q = cmcArrayDict[symbol.toUpperCase()]?.quote?.USD;
     return market.row(symbol.toUpperCase(), q?.price, q?.percent_change_24h);
@@ -497,6 +507,8 @@ function quoteAge(coin) {
   return (devMode ? 'test data · ' : '') + (market.fresh(coin, cacheUpdatedAt, maxQuoteAge) ? '' : '⚠ stale or unavailable · ') + relativeTime(time);
 }
 
+// Try the whole name first so "Bitcoin Cash" stays together. Commas separate full
+// names in a list, and the old space-separated ticker syntax still works.
 function priceInputs(text) {
   const value = String(text || '').trim();
   if (!value) return [];
@@ -504,6 +516,8 @@ function priceInputs(text) {
   return value.includes(',') ? value.split(',').map(x => x.trim()).filter(Boolean) : value.split(/\s+/);
 }
 
+// The market pages and the full coin list refresh independently. Rebuild this index
+// on the first lookup after either one changes so we never keep the old price objects.
 function assets() {
   if (!assetIndex) assetIndex = market.indexAssets(cgArrayDictParsed, cgCoinList);
   return assetIndex;
@@ -521,6 +535,11 @@ function ambiguity(matches) {
 function assetLabel(coin) {
   return coin.symbol.toUpperCase() + ' · ' + coin.name + ' (id:' + coin.id + ')';
 }
+
+//------------------------------------------
+//------------------------------------------
+
+// CoinGecko contract lookups can return prices too small for the usual USD formatting.
 
 function formatOnchainUsdPrice(price) {
   if (!Number.isFinite(price)) return 'n/a';
@@ -558,20 +577,29 @@ async function getPriceCGByContract(contractAddress, interaction) {
   }
 }
 
+// Function for CoinGecko prices
+// (in similar format the list-style cmc command above)
+
 async function getPriceCG(coins, channel, action = '-', interaction) {
   const output = interaction ? makeResponder(interaction) : channel;
+  // don't let command run if cache is still updating for the first time
   if (cacheUpdateRunning) return output.fail('Market data is still loading. Try again shortly.');
   if (!coins.length || coins.length > 200) return output.fail('Provide between 1 and 200 assets.');
   const entries = coins.map(input => {
     const options = assets().matches(action === 'm' ? 'id:' + input : input);
     return { input, options };
   });
+  // The market cache normally holds the top 1,000 coins. Real coins past that (RTM, KMD...) used to
+  // come back "not found" with themselves as the suggestion. Price them live instead, in a batched
+  // request. The dispatcher already deferred the interaction before we got here.
   const ids = entries.map(e => e.options[0]?.id).filter(Boolean);
   const quotes = await resolveCoinsByIds(ids);
   if (!quotes.size && (!interaction || entries.length <= 3)) {
     if (!interaction) return output.fail('No market data for these assets.');
     return replyCoinsNotFound(interaction, channel, coins, 'cg');
   }
+  // Keep the input order, including the coins we couldn't price. A shared symbol gets
+  // its full name and ID here so the user can ask for another match explicitly.
   const rows = entries.map(({ input, options }) => {
     const coin = quotes.get(options[0]?.id);
     if (!coin) return cleanQuery(input) + ' · unavailable';
@@ -582,6 +610,11 @@ async function getPriceCG(coins, channel, action = '-', interaction) {
   return sendRows(output, '**CoinGecko · USD · 24h**', rows);
 }
 
+//------------------------------------------
+//------------------------------------------
+
+// Function for Crypto Compare prices
+
 async function getPriceCC(coins, channel) {
   const symbols = coins.map(c => c.toUpperCase());
   const prices = await ccPriceFull(symbols, ['USD']);
@@ -590,6 +623,11 @@ async function getPriceCC(coins, channel) {
     return market.row(symbol, usd?.PRICE, usd?.CHANGEPCT24HOUR);
   }));
 }
+
+//------------------------------------------
+//------------------------------------------
+
+// Function for grabbing prices of stocks using Finnhub
 
 async function getStocks(symbol, channel) {
   if (!keys.finnhub) return channel.fail('Stock quotes are not configured.');
@@ -607,11 +645,18 @@ async function getStocks(symbol, channel) {
   return channel.send(market.row(symbol.toUpperCase(), data.c, pct));
 }
 
+//------------------------------------------
+//------------------------------------------
+
+// Function to grab coin purpose and description data from cached CoinGecko metadata
+
 async function getCoinDescription(input, channel) {
   const coin = await resolveCoin(input);
   if (!coin) return channel.send(await coinNotFoundMessage(input, { interaction: channel.interaction, command: 'info' }));
+  // A brand new coin can be in the tickers cache but missing from the metadata cache.
   const meta = metadata.data.find(entry => entry.slug === coin.id);
   const text = meta?.description || 'Description unavailable. See https://www.coingecko.com/en/coins/' + encodeURIComponent(coin.id);
+  // check against discord's embed description size limit and cleanly split if necessary
   for (const page of chunkString(text, 3900)) {
     const embed = new EmbedBuilder().setTitle(assetLabel(coin).slice(0, 256))
       .setDescription(page).setColor('#1b51be').setFooter({ text: 'CoinGecko' });
@@ -620,12 +665,28 @@ async function getCoinDescription(input, channel) {
   }
 }
 
+//------------------------------------------
+//------------------------------------------
+
+// Function that retrieves current fear/greed index value
+
 async function getFearGreedIndex(channel) {
   const result = await fetchFearGreed();
   if (!Number.isFinite(result?.value)) throw new Error('Fear and Greed unavailable');
   return channel.send({ embeds: [new EmbedBuilder().setTitle('Fear & Greed Index')
     .setDescription(`**${result.value}/100** · ${result.classification}`).setColor('#9d8dff').setFooter({ text: 'Alternative.me' })] });
 }
+
+//------------------------------------------
+//------------------------------------------
+
+// Perpetual swap funding rates, read across several exchanges.
+//
+// This used to open a BitMEX realtime websocket per invocation, count to the 4th message, and never
+// close the socket. That leaked a live connection on every call, and because no 'error' listener was
+// attached, an unhandled 'error' event would take down the whole process. ccxt's unified
+// fetchFundingRate is one REST call per exchange with nothing to clean up, and it lets us cover the
+// venues that actually carry the open interest instead of BitMEX alone.
 
 const FUNDING_EXCHANGES = [
   { name: 'Binance', client: () => clientBinanceFutures, symbols: base => [`${base}/USDT:USDT`] },
@@ -672,6 +733,9 @@ async function getFundingRates(coin, channel, interaction) {
     const ratePercent = (result.fundingRate * 100);
     const arrow = ratePercent >= 0 ? '🟢' : '🔴';
 
+    // Funding intervals are not universally 8 hours: plenty of alt perps settle every 4h or 1h, so
+    // assuming 3 payments a day overstates or understates the annualized figure badly. ccxt reports
+    // the interval as a string like "8h" when the venue provides it.
     // Only annualize when the exchange supplies the funding period.
     const hours = Number(/^(\d+)h$/.exec(result.interval || '')?.[1]);
     const period = hours ? ` every ${hours}h\n(${(ratePercent * 24 / hours * 365).toFixed(1)}%/yr)` : ' · interval unknown';
@@ -715,6 +779,7 @@ async function getFundingRates(coin, channel, interaction) {
 
 async function getBinanceLongsShorts(channel, author, interaction) {
 
+  // Check if Coinalyze API key exists
   if (!keys.coinalyze) {
     return (interaction ? makeResponder(interaction) : channel).fail('Long/short data is not configured.');
   }
@@ -766,12 +831,25 @@ async function getBinanceLongsShorts(channel, author, interaction) {
   }
 }
 
+//------------------------------------------
+//------------------------------------------
+
+// Function that converts value of one coin into value in terms of another coin using CG prices
+// /convert and /ask share the same conversion math so they agree on fiat rates and stale prices.
+
 async function priceConversionTool(from, to, amount, interaction) {
   const result = await convertAmount({ from, to, amount }, aiMarketDeps());
   if (result.error) return interaction.editReply(result.error);
   const label = side => side.name ? side.name + ' (' + side.code + ')' : side.code;
   return interaction.editReply(`${amount} ${label(result.from)} → **${result.result} ${label(result.to)}**`);
 }
+
+//------------------------------------------
+//------------------------------------------
+
+// From the etherscan api, get the balance
+// for a given ethereum address. The balance is returned
+// in weis.
 
 async function getEtherBalance(author, address, channel, action = 'b') {
   if (action !== 'tx' && !hasKeccak) {
@@ -780,9 +858,13 @@ async function getEtherBalance(author, address, channel, action = 'b') {
   if (action === 'ens') {
     if (!keys.infura) return channel.fail('ENS resolution is not configured.');
     let wallet;
+    // Awaited with a catch: an unreachable Infura endpoint or a malformed name used to reject with
+    // nothing attached, which left the caller's deferred reply hanging forever.
     try { wallet = await resolveEns(ethereumRpcUrl, address); }
     catch { return channel.fail('Unable to resolve the ENS name right now.'); }
     if (!wallet) {
+      // A name can have a registry owner and no ETH record. Only use the owner to
+      // tell those cases apart. It may be a registrar, not the user's wallet.
       const owner = await getEnsOwner(ethereumRpcUrl, address);
       return channel.send(/^0x0{40}$/.test(owner) ? 'No registration found.' : 'No ETH address record is set.');
     }
@@ -810,9 +892,17 @@ async function getEtherBalance(author, address, channel, action = 'b') {
   if (!isAddress(address)) return channel.fail('Invalid ETH address checksum.');
   const wei = await query({ module: 'account', action: 'balance', address, tag: 'latest' });
   if (!/^\d+$/.test(wei)) throw new Error('Invalid ETH balance');
+  // Keep wei as decimal digits. Converting the whole balance to a Number first can
+  // lose the small change before we even move the decimal point.
   const digits = String(wei).padStart(19, '0');
   return channel.send(`${address} · ${digits.slice(0, -18)}.${digits.slice(-18).replace(/0+$/, '') || '0'} ETH`);
 }
+
+//------------------------------------------
+//------------------------------------------
+
+// Collect Ethereum gas tracking stats
+// from Etherscan.
 
 async function getEtherGas(channel, author, interaction) {
   if (!keys.etherscan) return makeResponder(interaction).fail('Gas tracking is not configured.');
@@ -820,6 +910,12 @@ async function getEtherGas(channel, author, interaction) {
   if (gas.error || ![gas.safe_gwei, gas.standard_gwei, gas.fast_gwei].every(Number.isFinite)) throw new Error('Gas lookup failed');
   return interaction.editReply(`**Ethereum gas · gwei**\nSlow ${gas.safe_gwei} · Average ${gas.standard_gwei} · Fast ${gas.fast_gwei} · Etherscan`);
 }
+
+//------------------------------------------
+//------------------------------------------
+
+// Send top 5 biggest gainer and loser
+// coins of the past 24hrs
 
 function getBiggestMovers(channel) {
 
@@ -855,12 +951,13 @@ function getBiggestMovers(channel) {
 //------------------------------------------
 //------------------------------------------
 
-// Send Coin360 coins heatmap
+// Function for getting total market cap data and BTC/ETH dominance from CG
 async function getMarketCap(input, interaction) {
   if (!input) {
     const { data } = await cgGlobal();
     return interaction.editReply(`Global market cap **${market.money(data.total_market_cap.usd)}** · BTC ${data.market_cap_percentage.btc.toFixed(2)}% · ETH ${data.market_cap_percentage.eth.toFixed(2)}%`);
   }
+  // Get market cap data for a specific coin from CG.
   const coin = await resolveCoin(input);
   if (!coin) return interaction.editReply(await coinNotFoundMessage(input, { interaction, command: 'mc' }));
   const fields = [
@@ -883,7 +980,7 @@ async function getMarketCap(input, interaction) {
 
 
 
-// The ten highest ranked coins, as ticker symbols. The cache is rank-sorted but can carry
+// The ten highest ranked coins, as exact IDs. The cache is rank-sorted but can carry
 // unranked entries ahead of rank 1, so this walks forward from wherever rank 1 actually sits.
 function getTop10Symbols() {
   let cursor = 0;
@@ -910,6 +1007,12 @@ function findCachedCoinById(coinId) {
   return null;
 }
 
+/**
+ * The cache first, then one live lookup. Every command that needs market data for a user-named
+ * coin should use this rather than a direct ticker lookup, so the page cap stays invisible to users.
+ * @param {string} query ticker, name, market cap rank or id:slug
+ * @returns {Promise<object|null>}
+ */
 async function resolveCoin(query) {
   const coin = assets().matches(query)[0];
   if (!coin) return null;
@@ -973,6 +1076,8 @@ async function resolveCoinsByIds(coinIds) {
   return found;
 }
 
+// Portfolios and /cg often ask for the same coins at once. Sorting just the request key
+// lets them share a fetch without changing either caller's display order.
 const inflightMarkets = new Map();
 function sharedMarkets(ids) {
   const key = [...ids].sort().join(',');
@@ -1142,9 +1247,9 @@ async function getTrendingCoins(channel, interaction) {
 
     Price alerts.
 
-    Users register a target price; a job checks live prices every minute and DMs them when the
-    target is crossed. Alerts are one row per alert (rather than a JSON blob per user) so the
-    scan can select only what it needs and expiry can be pruned in SQL.
+    Users register a target price. A job checks the latest available quotes every minute
+    and DMs them when the target is crossed. Alerts are one row per alert (rather than a
+    JSON blob per user) so the scan can select only what it needs and expiry can be pruned in SQL.
 
   -------------------------------------------- */
 
@@ -1189,6 +1294,8 @@ async function addPriceAlert(interaction, coinInput, targetPrice) {
     return;
   }
 
+  // Direction is inferred from where the price sits now, which is what people mean in practice:
+  // a target above the current price is a "rises to" alert, below it is a "falls to" alert.
   const direction = targetPrice > coin.current_price ? 'above' : 'below';
   const inserted = await jobs.transaction(dbPool, 'alerts:' + interaction.user.id, async db => {
     const count = await db.query('SELECT COUNT(*) FROM tsukibot.pricealerts WHERE user_id=$1', [interaction.user.id]);
@@ -1271,9 +1378,9 @@ async function removePriceAlert(interaction, alertId) {
 
 // Runs on a timer. One batched price call covers every coin anyone is watching.
 //
-// The single-run guard matters because the scan awaits network calls between reading the alerts and
-// deleting the triggered ones: a slow CoinGecko response could otherwise let the next minute's run
-// select the same rows and deliver every alert twice.
+// The single-run guard keeps two ticks in this process from doing the same price lookups.
+// More than one bot process can still see the same crossing. The database decides which
+// worker gets to queue it, and a missed refresh must not block delivery of an earlier alert.
 let alertScanRunning = false;
 
 async function checkPriceAlerts() {
@@ -1294,9 +1401,27 @@ async function runPriceAlertScan() {
   const alerts = await dbPool.query('SELECT * FROM tsukibot.pricealerts WHERE snooze_until IS NULL OR snooze_until <= NOW()');
   if (alerts.rows.length === 0) return;
 
+  /* This scan runs every minute. It used to spend a CoinGecko credit on every one of those runs
+     whenever any alert existed: 1,440 a day, which on a demo key is more than four times the
+     entire daily budget on its own.
+
+     Ordinary alerts deliberately ride the cache refresh rather than fetching their own quotes. An earlier
+     version fetched fresh quotes on a timer, which sounds prudent but bought almost nothing: the
+     cache refreshes every 30 minutes, so paying every 20 improved worst-case alert latency from
+     30 minutes to 20 while consuming about a fifth of the entire monthly quota. Following the
+     cache costs nothing and gives up ten minutes.
+
+     What the cache genuinely cannot answer is a coin outside the pre-cached pages, which has no
+     price at all. Those are fetched here, still gated on an interval: without the gate a single
+     alert on an obscure coin would fetch every minute, which is how this cost 1,440 a day
+     originally. In the normal case, where every watched coin is in the cache, this block never
+     needs to fetch an ordinary quote. */
+
   const coinIds = [...new Set(alerts.rows.map(row => row.coin_id))];
   const prices = Object.create(null);
   for (const coinId of coinIds) {
+    // A stale cached quote is deliberately null. Only an absent coin (undefined) belongs
+    // in the uncached batch, or an outage could put the entire list on the live endpoint.
     const cached = findCachedCoinById(coinId);
     if (cached) prices[coinId] = market.fresh(cached, cacheUpdatedAt, maxQuoteAge)
       ? { usd: cached.current_price, observed: market.observed(cached, cacheUpdatedAt) } : null;
@@ -1308,12 +1433,16 @@ async function runPriceAlertScan() {
     lastAlertLiveFetch = Date.now();
     batches.push({ ids: uncached });
   }
+  // Faster checks are opt-in and have their own daily request cap. Leave out any IDs
+  // already covered by the ordinary batch on this tick.
   if (fastAlertsEnabled) {
     const normal = new Set(batches[0]?.ids);
     const ids = [...new Set(alerts.rows.filter(a => a.fast && !normal.has(a.coin_id)).map(a => a.coin_id))];
     batches.push({ ids, fast: true });
   }
   for (const { ids, fast } of batches) {
+    // CoinGecko accepts a comma-separated id list. Chunk it to keep the URL a sane
+    // length if the bot ever ends up watching hundreds of coins.
     for (let i = 0; i < ids.length; i += 100) {
       if (fast && !await jobs.reserveAlertRequest(dbPool,fastAlertLimit)) break;
       const chunk = ids.slice(i, i + 100);
@@ -1341,6 +1470,8 @@ async function runPriceAlertScan() {
   }
 }
 
+// An alert can contain private financial information. A closed DM leaves a failed
+// delivery in /alert history for the user to retry. Never send it to the original channel.
 async function deliverAlert(task) {
   const data = task.payload;
   const user = await client.users.fetch(task.user_id);
@@ -1384,7 +1515,7 @@ async function alertTools(interaction, sub) {
     Portfolio tracking.
 
     Deliberately a separate table from tsukibot.profiles rather than an extra column on it: the
-    tbpa watchlist stores its coins as a single delimited string, and bolting amounts onto that
+    old tbpa watchlist stored its coins as a single delimited string, and bolting amounts onto that
     format would make both features harder to read. /tbpa stays the quick watchlist; /portfolio
     is the one that carries amounts.
 
@@ -1408,6 +1539,7 @@ async function ensureHoldingsTable() {
 
 async function setHolding(interaction, coinInput, amount) {
   const user = interaction.user.id;
+  // An amount of zero is the natural way to say "I no longer hold this", so treat it as a removal.
   if (amount === 0) return interaction.editReply(await personal.removeHolding(dbPool, user, coinInput));
   if (!market.validPrice(amount)) return interaction.editReply('Provide a positive holding amount.');
   const matches = assets().matches(coinInput);
@@ -1415,6 +1547,8 @@ async function setHolding(interaction, coinInput, amount) {
   const coin = await resolveCoin(coinInput);
   if (!coin) return interaction.editReply(await coinNotFoundMessage(coinInput, { interaction, command: 'portfolio' }));
   const cost = interaction.options.getNumber('cost');
+  // Count and write under the same per-user lock. Updating a holding at the limit is
+  // fine, and leaving out the cost should preserve the basis the user already entered.
   const stored = await jobs.transaction(dbPool, 'holdings:' + user, async db => {
     const count = await db.query('SELECT count(*) FROM tsukibot.holdings WHERE user_id=$1 AND coin_id<>$2', [user,coin.id]);
     if (Number(count.rows[0].count) >= MAX_HOLDINGS_PER_USER) return false;
@@ -1524,6 +1658,8 @@ async function showPortfolio(interaction) {
   }
 
   priced.sort((a, b) => (b.value || 0) - (a.value || 0));
+  // An unpriced holding is still part of the portfolio. Show how much we could value,
+  // and only count a profit or loss when both the current price and the cost are known.
   const covered = priced.filter(h => h.value != null);
   const coverage = covered.length + '/' + priced.length + ' priced';
   const basis = covered.filter(h => h.cost != null);
@@ -1538,6 +1674,9 @@ async function showPortfolio(interaction) {
   }
   const move = (pct) => pct == null ? '  --  ' : `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
 
+  // Discord embeds render in a proportional font, so padding with spaces does nothing there.
+  // The holdings table therefore lives in a code block, which is the only way to get columns
+  // to actually line up.
   const symbolWidth = Math.max(4, ...priced.map(h => h.symbol.length));
   const valueWidth = Math.max(6, ...priced.map(h => h.value == null ? 0 : formatUsdAmount(h.value).length));
 
@@ -1668,6 +1807,8 @@ async function showPortfolio(interaction) {
 async function clearPortfolio(interaction) {
   const user = interaction.user.id;
   const snapshot = async db => (await db.query('SELECT coin_id,xmin::text AS revision FROM tsukibot.holdings WHERE user_id=$1 ORDER BY coin_id', [user])).rows;
+  // Confirm the holdings the user saw. If another command edits the portfolio while
+  // the button is on screen, ask them to review the new list before clearing it.
   const before = await snapshot(dbPool);
   if (!before.length) return interaction.editReply('Your portfolio is empty.');
   return interaction.editReply(personal.confirmation(user, 'Clear portfolio', `Remove all ${before.length} holdings?`,
@@ -1695,7 +1836,7 @@ async function clearPortfolio(interaction) {
 
     perUserDaily caps how many answers one person can generate per UTC day (bot admins are exempt).
     dailyBudgetUsd stops all AI generation for the rest of the UTC day once the estimated spend
-    reaches it. Cached answers count against neither. Both reset on restart.
+    reaches it. Cached answers count against neither. PostgreSQL keeps the reservations across restarts.
 
   -------------------------------------------- */
 
@@ -1730,6 +1871,7 @@ const aiLimits = {
   dailyBudgetUsd: positiveNumber(aiSettings.dailyBudgetUsd, 10),
   reserveUsd: positiveNumber(aiSettings.reserveUsd, 0.50)
 };
+// A scheduled brief has no caller to charge. It still uses the shared daily budget.
 function runAI(interaction, operation) {
   const id = interaction?.user?.id;
   return aiBudget.run(dbPool, aiLimits, id && !isBotAdmin(id) ? id : null, operation, ai.sumUsage);
@@ -2471,8 +2613,8 @@ async function readRecentErrorLog(sinceMs) {
     Recurring scheduled posts.
 
     A stored job is just {command, args, channel, interval} replayed through the same functions the
-    slash commands use. Those functions already accept a Discord channel for their non-interaction
-    path, so a real TextChannel can be handed straight to them with no adapter.
+    slash commands use. The small channel adapter below also lets the person creating a job
+    preview it without actually posting in the destination channel.
 
     Due jobs are found by polling once a minute rather than by registering a node-schedule entry
     per job. That keeps the schedule in the database as the single source of truth, so nothing has
@@ -2655,6 +2797,8 @@ async function manageSchedule(interaction, sub, id) {
 
 async function runScheduledPost(post, preview, deliveryId) {
   const target = preview || await client.channels.fetch(post.channel_id);
+  // Permissions can change long after /schedule create. Check the destination again
+  // before fetching prices, rendering a chart or paying for an AI brief.
   if (!preview) {
     if (!target?.isTextBased() || target.guildId !== post.guild_id) throw Object.assign(new Error('Channel unavailable'),{ code: 10003 });
     const botPermissions = target.permissionsFor(target.guild.members.me);
@@ -2664,6 +2808,8 @@ async function runScheduledPost(post, preview, deliveryId) {
     }
   }
   let part = 0;
+  // Give each page its own nonce. Retrying the same delivery uses the same sequence
+  // so Discord can recognize recently sent pages even if our connection dropped mid-post.
   const channel = {
     guild: target.guild,
     send(payload) {
@@ -2704,6 +2850,8 @@ async function runScheduledPost(post, preview, deliveryId) {
   }
 }
 
+// Queue the due occurrences before delivering. src/jobs.js only advances next_due
+// after the post is sent, which keeps a failed attempt from skipping a whole interval.
 async function runDueScheduledPosts() {
   await jobs.enqueuePosts(dbPool);
   await jobs.deliver(dbPool,'post', (task,post) => runScheduledPost(post,null,task.delivery_id), telemetry.recordSystemEvent,
@@ -2733,7 +2881,9 @@ async function handleWatchlist(interaction, action, inputs) {
 const client = new Client({ intents: [GatewayIntentBits.Guilds], shards: 'auto', allowedMentions: { parse: [] } });
 const clientShardHelper = new ShardClientUtil(client);
 
-// Wait for the client to be ready, then load up.
+// Let Discord come online even when PostgreSQL is still starting. The dispatcher gates
+// only the commands that need storage. In Docker the migration login has already run
+// the schema scripts, so the bot can use a restricted role here.
 async function prepareStorage() {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
@@ -2759,6 +2909,7 @@ async function prepareStorage() {
   setTimeout(prepareStorage,60000).unref();
 }
 
+// Wait for the client to be ready, then load up.
 client.once('clientReady', async () => {
 
   if (keys.dbl == 'yes') {
@@ -2792,7 +2943,12 @@ client.once('clientReady', async () => {
     updateCmcKey();
     getCMCData().catch(logStartupFailure('getCMCData'));
   }
+  // Raise the startup gate before kicking off the first pass, not after. getCGData suspends at its
+  // first await, so setting this afterwards left a window where commands saw the gate down.
   cacheUpdateRunning = true;
+  // Daily snapshots of what users have set up (alerts, portfolios, schedules, watchlists), which is
+  // what gives /usage features a trend. One is taken now so a fresh install has a first point, then
+  // one a day just after midnight. Restarts add extra rows; the readers keep the latest per day.
   void prepareStorage().then(async () => {
     if (dbReady && !devMode) await telemetryReports.recordFeatureSnapshot().catch(logStartupFailure('feature snapshot'));
     setInterval(async () => {
@@ -2814,6 +2970,7 @@ client.once('clientReady', async () => {
       await dbPool.query("DELETE FROM tsukibot.deliveries WHERE state='sent' AND delivered_at < NOW()-INTERVAL '30 days'");
     }).on('error',logStartupFailure('daily maintenance'));
   }
+  // Resolve who owns the application so /usage has an admin list even when keys.api defines none.
   // For a team-owned app only the team owner is automatically a data admin.
   client.application.fetch()
     .then(app => {
@@ -2840,7 +2997,8 @@ client.once('clientReady', async () => {
     console.log(pc.yellow('Chart images are unavailable, /usage falls back to text charts: ' + pc.cyan(telemetryCharts.unavailableReason())));
   }
 
-  // Scheduled reports are disabled in development.
+  // The bot reporting to the owner unprompted: a weekly digest and a watchdog. Neither runs in dev
+  // mode. Development jobs have a separate opt-in below.
   usageInsights = createInsights({
     reports: telemetryReports,
     telemetry,
@@ -3211,6 +3369,8 @@ async function handleChartButton(interaction) {
   await renderChart(interaction, baseQuery, timeframe);
 }
 
+// Timeframe buttons edit the same chart. Key by the original message so an old render
+// that finishes late cannot overwrite the user's newest selection.
 const renders = new Map();
 function renderBusy() {
   return renders.size >= 12 || (cluster?.jobQueue?.size?.() || 0) >= 12;
@@ -3223,6 +3383,8 @@ async function renderChart(interaction, baseQuery, activeInterval) {
     if (!interaction.message) return interaction.editReply('Chart queue busy. Try again shortly.');
     return interaction.followUp({ content: 'Chart queue busy. Try again shortly.', flags: MessageFlags.Ephemeral });
   }
+  // Publish the replacement before waiting for the previous job. A third click can now
+  // supersede this one while it is still in the queue.
   const state = { actor: interaction.user.id };
   renders.set(key, state);
   const start = Date.now();
@@ -3318,6 +3480,8 @@ async function handleUsageCommand(interaction) {
 
     case 'prune': {
       const days = interaction.options.getInteger('keep_days');
+      // Preview with a confirm button: the number on the button is the number that was counted,
+      // so what gets confirmed is what was seen rather than a cutoff re-evaluated later.
       const snapshot = await telemetryReports.prunePreview(days);
       if (!snapshot.count) return interaction.editReply('Nothing to prune.');
       return interaction.editReply(personal.confirmation(interaction.user.id, 'Delete ' + snapshot.count + ' events',
@@ -3507,6 +3671,8 @@ async function handleUsageComponent(interaction) {
  * when none are configured. Delivery failures are logged per recipient, never thrown.
  * @param {object} payload a message payload ({embeds, files, content})
  */
+// One unreachable recipient shouldn't keep the others from getting the report.
+// A run where nobody received it needs to show up as a failure in the watchdog.
 async function sendUsageReport(payload) {
   const recipients = usageConfig.recipients.length > 0 ? usageConfig.recipients : [...applicationOwnerIds];
   const results = await Promise.allSettled(recipients.map(async id => {
@@ -3561,10 +3727,13 @@ client.on('interactionCreate', async interaction => {
 
   await dispatch(interaction, { dbReady, telemetry, handle: async ({command,opts,author,reply}) => {
     switch (command) {
+      // ---- TradingView charts ----
       case 'c':
         if (!cluster) await reply.fail('Chart renderer unavailable.');
         else await renderChart(interaction, opts.getString('query').trim().toLowerCase());
         break;
+
+      // ---- CoinGecko prices ----
       case 'cg': {
         const coins = priceInputs(opts.getString('coins'));
         if (opts.getString('network') && (coins.length !== 1 || !isLikelyContractAddress(coins[0]))) {
@@ -3575,6 +3744,8 @@ client.on('interactionCreate', async interaction => {
         } else await getPriceCG(coins,null,'-',interaction);
         break;
       }
+
+      // ---- Exchange prices ----
       case 'price': {
         const venue = opts.getString('exchange');
         const exchange = { coinbase: clientCoinbase, bitfinex: clientBitfinex, kraken: clientKraken,
@@ -3586,6 +3757,8 @@ client.on('interactionCreate', async interaction => {
         } catch { await reply.fail('Could not quote this exact pair on ' + venue + '. Check the pair or try again.'); }
         break;
       }
+
+      // ---- CoinMarketCap and CryptoCompare prices ----
       case 'cmc':
       case 'cc': {
         const coins = opts.getString('coins').trim().split(/\s+/);
@@ -3593,42 +3766,68 @@ client.on('interactionCreate', async interaction => {
         else await (command === 'cmc' ? getPriceCMC : getPriceCC)(coins, reply);
         break;
       }
+
+      // ---- Stocks ----
       case 'stocks':
         await getStocks(opts.getString('symbol'), reply);
         break;
+
+      // ---- Session stats ----
       case 'stats':
         await postSessionStats(null, interaction);
         break;
+
+      // ---- Help ----
       case 'help':
         await postHelp(interaction);
         break;
+
+      // ---- Fear/Greed index ----
       case 'fg':
         await getFearGreedIndex(reply);
         break;
+
+      // ---- Perpetual swap funding rates ----
       case 'funding':
         await getFundingRates(opts.getString('coin') || 'BTC', null, interaction);
         break;
+
+      // ---- Binance longs/shorts ----
       case 'ls':
         await getBinanceLongsShorts(null,author,interaction);
         break;
+
+      // ---- Ethereum gas ----
       case 'gas':
         await getEtherGas(null,author,interaction);
         break;
+
+      // ---- Coin360 heatmap ----
       case 'hmap':
         await reply.send(heatmapFile());
         break;
+
+      // ---- Biggest movers ----
       case 'movers':
         await getBiggestMovers(reply,author);
         break;
+
+      // ---- All-time high/low ----
       case 'ath':
         await getAllTimeHigh(opts.getString('coin'),null,interaction);
         break;
+
+      // ---- Side-by-side coin comparison ----
       case 'compare':
         await compareCoins(opts.getString('coin1'),opts.getString('coin2'),null,interaction);
         break;
+
+      // ---- CoinGecko trending ----
       case 'trending':
         await getTrendingCoins(null,interaction);
         break;
+
+      // ---- AI market brief ----
       case 'brief':
         await getMarketBrief(interaction);
         break;
@@ -3708,12 +3907,18 @@ client.on('interactionCreate', async interaction => {
       case 'info':
         await getCoinDescription(opts.getString('coin'),reply);
         break;
+
+      // ---- Market cap ----
       case 'mc':
         await getMarketCap(opts.getString('coin'),interaction);
         break;
+
+      // ---- Conversion ----
       case 'convert':
         await priceConversionTool(opts.getString('from'),opts.getString('to'),opts.getNumber('amount'),interaction);
         break;
+
+      // ---- Translation ----
       case 'translate': {
         const targetLanguage = ai.normalizeTargetLanguage(opts.getString('to'));
         if (!targetLanguage) {
@@ -3751,6 +3956,8 @@ client.on('interactionCreate', async interaction => {
         await getPriceCG(getTop10Symbols(),reply,'p');
         break;
       }
+
+      // ---- Personal price array (tbpa) ----
       case 'watchlist':
       case 'tbpa':
       case 'tbpa-add':
@@ -3758,10 +3965,14 @@ client.on('interactionCreate', async interaction => {
         await handleWatchlist(interaction,command === 'tbpa-add' ? 'add' : command === 'tbpa-remove' ? 'remove' : 'show',
           priceInputs(opts.getString('coins')));
         break;
+
+      // ---- Tags ----
       case 'tag':
         await personal.tag(dbPool,interaction,Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)
           || interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)));
         break;
+
+      // ---- Personal data and deletion ----
       case 'privacy':
         if (opts.getBoolean('erase')) {
           await interaction.editReply(personal.confirmation(author.id,'Delete personal data',
@@ -3769,6 +3980,8 @@ client.on('interactionCreate', async interaction => {
             async () => { await telemetry.forget(author.id); return personal.erase(dbPool,author.id); }));
         } else await interaction.editReply('Saved positions and alerts are private. Usage records contain IDs, commands and selected market tickers. AI commands send text or charts to Anthropic. Use /privacy erase:true to request deletion.');
         break;
+
+      // ---- Invite link ----
       case 'invite':
         await interaction.editReply(`Invite this bot: <https://discord.com/oauth2/authorize?client_id=${client.user.id}&scope=bot%20applications.commands&permissions=52224>`);
         break;
@@ -4088,6 +4301,7 @@ async function chartsProcessingCluster() {
       const exchanges = ['binance', 'bitstamp', 'bitbay', 'bitfinex', 'bittrex', 'bybit', 'coinbase', 'ftx', 'gemini', 'hitbtc', 'kraken',
         'kucoin', 'okcoin', 'okex', 'poloniex'];
 
+      // Check for missing pair and replace it with usd for any coin found in the CG cache if only a ticker is provided
       if (cgArrayDictParsed.some(c => c.symbol === args[1])) args[1] += 'usd';
 
       // If the user explicitly named an exchange, prefix it so TradingView uses that exchange.
@@ -4303,6 +4517,7 @@ function runChartSelfTest() {
 async function getCoin360Heatmap() {
 
   const grabHmap = async ({ page, data: url }) => {
+    // Open the page and wait for it to load up
     const response = await page.goto(url, {waitUntil:'domcontentloaded', timeout:20000});
     if (!response?.ok()) throw new Error('Heatmap unavailable');
 
@@ -4566,11 +4781,22 @@ function cgSleepFloor() {
 const CG_USER_AGENT = 'TsukiBot/1.0 (+https://github.com/EthyMoney/TsukiBot)';
 
 // fetch() wrapper that applies the CoinGecko base URL, auth headers and User-Agent.
+/*
+  Direct replacements for the coingecko-api npm package.
+
+  That package is from 2019 and predates CoinGecko's API keys entirely, so every call made through
+  it was sent unauthenticated no matter what key was configured — meaning /cg and /convert stayed on
+  the public per-IP rate limit while the cache refresh enjoyed the demo tier.
+
+  Note these return the API response directly. The old package wrapped everything in an extra
+  { success, message, code, data } envelope, which is why the call sites used to read `data.data`.
+*/
+
 /**
- * The single choke point for every CoinGecko request, which is what makes credit accounting
- * possible: one call here is one credit, so recording each one gives an exact spend rather than an
- * estimate. A demo key allows only 10,000 a month, and the endpoint breakdown is the difference
- * between guessing at where they went and knowing.
+ * Most CoinGecko requests come through here. The coin list and on-chain lookups
+ * can supply their own URL, so they call trackedProvider directly. Count attempts
+ * by endpoint to show where the quota went. Only the provider can say which of
+ * those attempts were billed.
  *
  * Recording is fire-and-forget through the telemetry buffer, so it adds no latency to the request.
  *
@@ -4580,6 +4806,8 @@ const CG_USER_AGENT = 'TsukiBot/1.0 (+https://github.com/EthyMoney/TsukiBot)';
  */
 async function cgFetch(path, init = {}) {
   const apiConfig = getCGRestConfig();
+  // Group by endpoint, not full URL: the query string carries coin ids and page numbers, which
+  // would make every request its own unique row and the report useless.
   return trackedProvider(path.split('?')[0])(apiConfig.baseUrl + path, {
     ...init, headers: { accept: 'application/json', 'user-agent': CG_USER_AGENT, ...apiConfig.headers, ...init.headers }
   });
@@ -4600,6 +4828,8 @@ function trackedProvider(label) {
       error = err;
       throw err;
     } finally {
+      // 429 still consumes the request even though it returns nothing useful, and separating it is
+      // how a rate limit becomes visible in the report instead of looking like ordinary traffic.
       const ok = status >= 200 && status < 300;
       telemetry.recordSystemEvent('coingecko-call', {
         subcommand: endpoint,
@@ -4924,6 +5154,8 @@ async function runCGDataPass(status) {
 
 
   // sort by MC rank ascending order with nulls placed at the end
+  // Validate all the pages before publishing any of them. A partial refresh must not
+  // replace the last good set of quotes that the portfolio and alert code depend on.
   market.validateSnapshot(coinDataJsonArr,cgArrayDictParsed.length,CG_MAX_PAGES,maxQuoteAge);
   let marketDataFiltered = coinDataJsonArr.sort(function (a, b) {
     return (b.market_cap_rank != null) - (a.market_cap_rank != null) || a.market_cap_rank - b.market_cap_rank;
@@ -4994,8 +5226,8 @@ async function updateExchangeRates() {
  ---------------------------------- */
 
 async function updateCoins() {
-  // Awaited: the refresh is async, so reading the file first meant pairs_CG_arr was always reloaded
-  // with the *previous* run's contents and newly listed coins stayed unknown for an extra cycle.
+  // Await the refresh before rebuilding the index. Reading the file first meant the bot
+  // used the previous run's contents and newly listed coins stayed unknown for an extra cycle.
   // Pass the key config through so this call gets the same rate limit as the rest of the refresh.
   const updated = await reloaderCG.update(getCGRestConfig(), trackedProvider('list'));
   if (!updated) {
@@ -5039,12 +5271,16 @@ function initializeFiles() {
       throw new Error('Invalid JSON: ' + file);
     }
   }
+  // Full coin list, for resolving anything the market cache does not pre-load.
   cgCoinList = json('./common/coinsCG.json', [], true);
   cgCoinList = Array.isArray(cgCoinList) ? cgCoinList.filter(c => c?.id && c.symbol && c.name) : [];
+  // server tags from the old JSON file, imported once by prepareStorage
   tagsJSON = devMode ? {tags:[]} : json('tags.json',{tags:[]});
+  //coin metadata
   metadata = json('./common/metadata.json',{data:[]}, true);
   if (!Array.isArray(metadata?.data)) metadata = {data:[]};
   metadata.data = metadata.data.filter(c => c?.slug);
+  //api keys
   keys = json(process.env.TSUKIBOT_KEYS_FILE || './common/keys.api',{});
 
   applyEnvironmentOverrides();
@@ -5485,7 +5721,10 @@ const READY_TIMEOUT_MS = 120000;
 let isReady = false;
 let readyWatchdog = null;
 
-// Cover stalled gateway logins as well as a missing ready event.
+// login() resolving only means the handshake got far enough to accept the token. The gateway can
+// still fail to finish becoming ready, which is its own silent-failure mode, so it gets its own
+// deadline. Arm it before the handshake to cover a stalled login too. Each failed attempt
+// clears its timer so it won't interrupt the backoff before the next attempt.
 function armReadyWatchdog() {
   if (isReady || readyWatchdog) return;
   readyWatchdog = setTimeout(() => {

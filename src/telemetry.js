@@ -288,13 +288,14 @@ function scheduleFlush() {
   if (typeof flushTimer.unref === 'function') flushTimer.unref();
 }
 
+let lastFlushAt = 0;
+const writes = new Set();
+
 /**
  * Writes everything currently buffered. Safe to call at any time, including
  * concurrently with itself: the buffer is swapped out before the await.
  * @returns {Promise<number>} rows written
  */
-let lastFlushAt = 0;
-const writes = new Set();
 function flush() {
   const work = writeBatch();
   writes.add(work);
@@ -302,6 +303,9 @@ function flush() {
   return work;
 }
 
+// Remove pending keystrokes and buffered events before /privacy deletes the saved rows.
+// A batch that has already left the buffer can still be writing to PostgreSQL. Wait for
+// those inserts too, or an old event can reappear immediately after the deletion.
 async function forget(user) {
   for (const [key, pending] of pendingAutocomplete) {
     if (pending.event.userId === user) {
@@ -394,6 +398,12 @@ function describeActor(interaction) {
   };
 }
 
+// Provider error messages can echo a private command argument or a URL containing an API
+// key. Keep a Discord error code or the error type for grouping failures in /usage.
+function safeError(err) {
+  return typeof err.code === 'number' ? classifyError(err) : String(err.name || 'Error').slice(0, 64);
+}
+
 /**
  * Records a completed slash command.
  * @param {object} interaction
@@ -402,10 +412,6 @@ function describeActor(interaction) {
  * @param {any} [result.error]
  * @param {number} [result.durationMs]
  */
-function safeError(err) {
-  return typeof err.code === 'number' ? classifyError(err) : String(err.name || 'Error').slice(0, 64);
-}
-
 function recordCommand(interaction, result = {}) {
   if (!pool) return;
   try {
@@ -472,8 +478,9 @@ function recordButton(interaction, result = {}) {
  * Typing "bitcoin" fires seven interactions. Each is a prefix of the next, so
  * rather than writing seven rows the pending row for that user and option is
  * overwritten and its settle timer reset. Only when the user stops typing for
- * AUTOCOMPLETE_SETTLE_MS does the final query get queued. Backspacing is the
- * same relationship in reverse and is treated the same way.
+ * AUTOCOMPLETE_SETTLE_MS does the search event get queued. Backspacing is the
+ * same relationship in reverse and is treated the same way. The query itself
+ * stays in memory for this comparison. Only the option name goes into params.
  *
  * A query that is unrelated to the pending one means a new search began, so the
  * pending row is committed before the new one starts.
@@ -520,13 +527,8 @@ function recordAutocomplete(interaction) {
   }
 }
 
-/**
- * Records something the bot did on its own behalf, with no interaction behind
- * it: a fired price alert, a scheduled post, a cache refresh. The user id is
- * whoever the action was for, which keeps per-user totals honest.
- * @param {string} command
- * @param {object} details
- */
+// List the fields each report actually uses. Adding a detail to a background job
+// shouldn't automatically make it part of the usage history or a dashboard export.
 const SYSTEM_PARAMS = {
   'ai-call': ['model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
     'web_searches', 'requests', 'fell_back', 'est_cost_usd'],
@@ -539,6 +541,13 @@ const SYSTEM_PARAMS = {
   'coin-not-found': ['suggested']
 };
 
+/**
+ * Records something the bot did on its own behalf, with no interaction behind
+ * it: a fired price alert, a scheduled post, a cache refresh. The user id is
+ * whoever the action was for. Reports exclude these events from active user counts.
+ * @param {string} command
+ * @param {object} details
+ */
 function recordSystemEvent(command, details = {}) {
   if (!pool) return;
   const allowed = Object.hasOwn(SYSTEM_PARAMS, command) ? SYSTEM_PARAMS[command] : [];

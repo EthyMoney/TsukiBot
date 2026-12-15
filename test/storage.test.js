@@ -7,6 +7,8 @@ const reports = require('../src/telemetry-reports');
 const budget = require('../src/ai-budget');
 const { sumUsage } = require('../src/ai');
 
+// Exercise the actual PostgreSQL queries. The nested tests run in order against the
+// same migrated database so a retry sees the state left by the failed attempt.
 test('storage and recovery with migrations applied twice', async (t) => {
   const db = await require('../test-support/database')(true);
   t.after(() => db.end());

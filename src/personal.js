@@ -1,9 +1,21 @@
+/* ------------------------------------------------------------------------
+ *
+ *                       TsukiBot - src/personal.js
+ *
+ * Personal coin lists, portfolio exports and server tags. Keep the Discord
+ * user ID on personal queries and the guild ID on server content. Leaving
+ * a server or clearing a watchlist shouldn't change anyone else's data.
+ *
+ * ------------------------------------------------------------------------ */
+
 'use strict';
 
 const { randomBytes } = require('node:crypto');
 const { transaction } = require('./jobs');
 const { quotePages } = require('./market');
 
+// Only a random ID goes in the button. The proposed change and the user who requested
+// it stay here, so an expired button or one left over from a restart can't do any work.
 const confirmations = new Map();
 
 function confirmation(user, label, message, execute) {
@@ -29,6 +41,7 @@ async function confirm(i) {
   const item = confirmations.get(id);
   if (!item || item.user !== i.user.id)
     return i.reply({ content: 'Confirmation expired or unavailable.', flags: 64 });
+  // Consume it before the first await. A double click can otherwise run the change twice.
   confirmations.delete(id);
   await i.deferUpdate();
   try {
@@ -43,6 +56,8 @@ async function confirm(i) {
   }
 }
 
+// Match against what the user actually owns. A delisted coin may have disappeared from
+// CoinGecko entirely, but the user still needs to be able to remove it.
 async function removeHolding(pool, user, input) {
   const value = input.toLowerCase().trim();
   const { rows } = await pool.query(
@@ -61,6 +76,8 @@ async function removeHolding(pool, user, input) {
 
 function csv(rows) {
   const cell = (value) => {
+    // CSV quoting handles commas and quotes. Spreadsheet apps can still interpret a
+    // coin name as a formula, so mark those cells as text while preserving negative numbers.
     let text = String(value ?? '');
     if (/^\s*[=+@-]/.test(text) && !Number.isFinite(Number(text))) text = "'" + text;
     return '"' + text.replaceAll('"', '""') + '"';
@@ -68,6 +85,12 @@ function csv(rows) {
   return Buffer.from(rows.map((row) => row.map(cell).join(',')).join('\r\n'));
 }
 
+// This function handles users personal coin
+// lists. Setting, displaying, and editing
+// of lists is handled here.
+//
+// Lock just this user's list while we check the size and apply the requested edits.
+// Keep one row per coin ID so removing BTC can't accidentally change WBTC.
 async function watchlist(pool, user, action, inputs, matches) {
   return transaction(pool, 'watch:' + user, async (db) => {
     const list = async () =>
@@ -114,6 +137,8 @@ async function watchlist(pool, user, action, inputs, matches) {
           continue;
         }
         const current = await list();
+        // Old .tbpa lists stored symbols alone. Replace that placeholder once the user
+        // picks a specific coin rather than guessing an ID during the migration.
         const legacy = 'legacy:' + coin.symbol.toLowerCase();
         if (current.some((r) => r.coin_id === legacy)) {
           await db.query('DELETE FROM tsukibot.watch_assets WHERE user_id=$1 AND coin_id=$2', [user, legacy]);
@@ -142,6 +167,7 @@ async function watchlist(pool, user, action, inputs, matches) {
   });
 }
 
+// Check links on the way out too. A tag imported from tags.json predates these checks.
 function normalizedLink(value) {
   if (!value || value.length > 1000 || /[\s<>]/.test(value)) return null;
   try {
@@ -158,6 +184,7 @@ function normalizedLink(value) {
   }
 }
 
+// Tags handler function
 async function tag(pool, interaction, moderator) {
   const { options, guildId, user } = interaction;
   const action = options.getSubcommand();
@@ -188,6 +215,8 @@ async function tag(pool, interaction, moderator) {
     return interaction.editReply(result.rowCount ? 'Created ' + name + '.' : 'That tag already exists.');
   }
   if (action === 'delete') {
+    // Only the tag's creator or a moderator may delete it. Matching on guild + name alone let
+    // any member of the server delete anyone else's tag.
     const result = await pool.query(
       'DELETE FROM tsukibot.tags WHERE guild_id=$1 AND name=$2 AND (author_id=$3 OR $4)',
       [guildId, name, user.id, moderator]
@@ -200,6 +229,8 @@ async function tag(pool, interaction, moderator) {
   return interaction.editReply(normalizedLink(rows[0]?.link) || 'Tag unavailable.');
 }
 
+// The import marker and the rows commit together. A partial import can be retried, and
+// restarting with the old file still present won't bring deleted tags back to life.
 async function importTags(pool, tags) {
   if (!tags?.length) return;
   await transaction(pool, 'tags', async (db) => {
@@ -217,6 +248,8 @@ async function importTags(pool, tags) {
   });
 }
 
+// A scheduled post belongs to the server even when this user set it up. Limit the
+// delivery cleanup to private alerts and leave shared posts and server tags in place.
 async function erase(pool, user) {
   await transaction(pool, 'erase:' + user, async (db) => {
     for (const table of ['holdings', 'watch_assets', 'pricealerts', 'usage_events']) {

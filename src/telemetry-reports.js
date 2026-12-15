@@ -725,10 +725,12 @@ async function getStorageStats() {
 }
 
 /**
- * Deletes events older than the retention period. Not scheduled automatically:
- * the whole point of this table is history, so trimming it is a deliberate act.
+ * How many rows a prune would remove. Shown on the confirmation button so the
+ * admin confirms a number they have seen, not a cutoff they have imagined.
+ * Keep both the time and the highest event ID. A buffered event can arrive late
+ * with an old timestamp and still have an ID above the preview's ceiling.
  * @param {number} days
- * @returns {Promise<number>} rows deleted
+ * @returns {Promise<{cutoff: string, ceiling: string, count: number}>}
  */
 async function prunePreview(days) {
   const [row] = await query(`WITH bounds AS (
@@ -738,6 +740,8 @@ async function prunePreview(days) {
   return { ...row, count: Number(row.count) };
 }
 
+// Scheduled retention takes its own preview. For a button click we reuse the original
+// bounds and skip the delete if the number of matching rows has since changed.
 async function pruneOlderThan(days, snapshot) {
   const { cutoff, ceiling, count } = snapshot || await prunePreview(days);
   const result = await pool.query(`WITH chosen AS MATERIALIZED (
@@ -1149,7 +1153,9 @@ async function getRecentRateLimits(hours) {
  *  (see docs/schema-additions.sql and the original profiles table), and a
  *  report on "how is the bot actually used" has to read both.
  *
- *  Watchlists now have one entry per asset ID and owner.
+ *  Watchlists used to live in tsukibot.profiles as one character(1000) string
+ *  like "{btc,eth,sol}". The migration splits that into rows. Group them here
+ *  so the two watchlist reports still see one list per person.
  */
 const WATCHLIST_CTE = `
     WITH lists AS (

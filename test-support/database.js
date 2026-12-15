@@ -4,6 +4,8 @@ const path = require('node:path');
 
 module.exports = async function database(realDatabase = false) {
   const file = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+  // Start with the old .tbpa format. Applying the upgrade twice simulates a restart
+  // and catches migrations that duplicate rows or undo changes on the second pass.
   const sql =
     `CREATE SCHEMA tsukibot;
     CREATE TABLE tsukibot.profiles(coins char(1000),id char(45) UNIQUE);
@@ -12,6 +14,8 @@ module.exports = async function database(realDatabase = false) {
     file('docs/schema-additions.sql') +
     file('src/schema.sql') +
     file('src/schema.sql');
+  // Only the storage suite opts into CI's empty PostgreSQL database. Other callers
+  // get their own disposable PGlite instance even when the variable is present.
   const url = realDatabase && process.env.TSUKIBOT_TEST_DB;
   if (url) {
     if (new URL(url).pathname !== '/tsuki_ci') throw new Error('Only an empty tsuki_ci test DB is supported');

@@ -1,5 +1,18 @@
+/* ------------------------------------------------------------------------
+ *
+ *                       TsukiBot - src/jobs.js
+ *
+ * A price crossing and a scheduled post both leave us with a message to
+ * deliver. Save that work first so a Discord outage or a bot restart does
+ * not make us forget who was waiting for a message.
+ *
+ * ------------------------------------------------------------------------ */
+
 'use strict';
 
+// A scope is shared across bot processes, e.g. two simultaneous edits to the same watchlist.
+// Use the supplied connection for the whole operation. PostgreSQL releases the advisory lock
+// at commit or rollback, so we don't have to remember to unlock a pooled connection ourselves.
 async function transaction(pool, scope, operation) {
   const db = await pool.connect();
   try {
@@ -30,6 +43,8 @@ async function reserveAlertRequest(db, limit) {
 }
 
 // Moving an alert to the delivery queue and retiring or disarming it are one operation.
+// Only the worker that actually changed the alert gets a row back from RETURNING. The saved
+// payload has everything needed for a retry, even after the original one-time alert is gone.
 async function trigger(db, alert, price, observed = Date.now()) {
   const action = alert.recurring
     ? 'UPDATE tsukibot.pricealerts SET armed=false, last_transition=$3'
@@ -47,6 +62,8 @@ async function trigger(db, alert, price, observed = Date.now()) {
   );
 }
 
+// The price has to cross back before we can fire again. Compare the quote's timestamp with
+// the last crossing so a slow response can't re-arm an alert using yesterday's price.
 async function rearm(db, alert, observed) {
   return db.query(
     `UPDATE tsukibot.pricealerts SET armed=true, last_transition=$2
@@ -56,6 +73,8 @@ async function rearm(db, alert, observed) {
   );
 }
 
+// The same post can be due on several successive scans while we wait for Discord.
+// The unique (job_id, due) pair gives all of those scans a single delivery to work on.
 async function enqueuePosts(db) {
   return db.query(`INSERT INTO tsukibot.deliveries(kind,user_id,job_id,due,payload)
     SELECT 'post',created_by,job_id,next_due,'{}' FROM tsukibot.scheduled_posts
@@ -63,6 +82,8 @@ async function enqueuePosts(db) {
     ON CONFLICT (job_id,due) DO NOTHING`);
 }
 
+// SKIP LOCKED lets other workers take the next message. The row lock only lasts for this
+// statement. A five-minute lease covers the send and expires if the worker goes away.
 async function claim(db, kind) {
   const { rows } = await db.query(
     `WITH candidate AS (
@@ -78,8 +99,14 @@ async function claim(db, kind) {
   return rows[0];
 }
 
-// Preserve the original minute boundary and skip missed periods. Daily wall times respect DST.
+// Timestamps are anchored to whole-minute boundaries and advanced by whole interval multiples
+// from their scheduled baseline, with a 30s jitter buffer. Stamping NOW() directly would record
+// sub-minute seconds/milliseconds; because node-schedule wakes on :00, that forced every check
+// to miss the top-of-minute tick and slip by +1 minute each run, compounding into monotonic drift.
+// For a daily post, work out tomorrow's local time first so a clock change doesn't move it an hour.
 async function finish(db, task, state) {
+  // A worker whose lease expired may still finish late. Match the attempt number before
+  // advancing the schedule so it can't overwrite the result of a newer attempt.
   const result = await db.query(
     `UPDATE tsukibot.deliveries SET state=$2, lease_until=NULL,
     delivered_at=CASE WHEN $2='sent' THEN NOW() ELSE NULL END,
@@ -103,6 +130,9 @@ async function finish(db, task, state) {
   }
 }
 
+// Limit each pass so a backlog can't keep the timer busy indefinitely. The send happens
+// outside the transaction. A crash after Discord accepts it can still lead to a retry,
+// so the caller uses the delivery ID to build the same Discord nonce on each attempt.
 async function deliver(pool, kind, send, record, notify) {
   for (let i = 0; i < 20; i++) {
     const task = await claim(pool, kind);
@@ -135,6 +165,8 @@ async function deliver(pool, kind, send, record, notify) {
     } finally {
       clearInterval(heartbeat);
     }
+    // Closed DMs (50007), Unknown Channel, Missing Access and Missing Permissions need
+    // someone to intervene. Keep failed DMs private and pause an unreachable scheduled post.
     const permanent = error && (task.attempts >= 5 || [50007, 10003, 50001, 50013].includes(error.code));
     const state = !error ? 'sent' : permanent ? 'failed' : 'pending';
     await transaction(pool, 'delivery:' + task.delivery_id, (db) => finish(db, task, state));

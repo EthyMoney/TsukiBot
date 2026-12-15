@@ -29,6 +29,7 @@ const telemetry = require('./src/telemetry');
 let pool, attempts = 0;
 function readKeys() {
   const file = process.env.TSUKIBOT_KEYS_FILE || './common/keys.api';
+  // No keys file: fall through to keyless access.
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) : {};
 }
 function getCGRestConfig() {
@@ -164,12 +165,15 @@ function formatDescription(description) {
 }
 
 const checkpoint = './common/metadata.partial.json';
+// Write next to the destination so rename can replace it in one step. The bot can
+// keep reading the previous metadata while this much slower crawl is still running.
 function writeAtomic(file,value) {
   const temp = file + '.' + process.pid + '.tmp';
   fs.writeFileSync(temp, JSON.stringify(value));
   fs.renameSync(temp,file);
 }
 
+//* once all of the coins have been collected and had their data formatted, this will get called to write the meta object to a file
 function writeToFile() {
   writeAtomic('./common/metadata.json',meta);
   if (skipped.length > 0) {
@@ -203,6 +207,8 @@ async function startup() {
     meta = saved;
     count = meta.data.length;
   }
+  // The list can change order between runs. Resume by CoinGecko ID, since skipping
+  // the first N entries would miss new listings and re-fetch coins we'd already paid for.
   const completed = new Set(meta.data.map(c => c.slug));
   for (let i = 0; i < cgCoinsList.data.length; i++) {
     const coinData = cgCoinsList.data[i];
@@ -238,8 +244,12 @@ async function run() {
     await pool?.end();
   }
 }
+
+// for starting when running this file directly
 if (require.main === module) run().catch(err => {
   console.error('Metadata refresh failed',err.code || err.name);
   process.exitCode = 1;
 });
+
+// for exporting to be imported and used in other files like the bot files
 exports.run = run;

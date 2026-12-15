@@ -1,3 +1,23 @@
+/* ------------------------------------------------------------------------
+ *
+ *                       TsukiBot - src/util/ethereum.js
+ *
+ * The few Ethereum helpers the bot needs: reading a hex quantity, spotting an
+ * address, and looking up who owns an ENS name.
+ *
+ * These replace web3.js, which the bot only used for those three things.
+ * web3.js was archived by its maintainers in March 2025 and pins zod 3, which
+ * has an advisory that is only fixed in zod 4 (GHSA-mrhx-c7xc-m3w5), so the
+ * whole web3 tree would have stayed flagged for good. Hashing uses Node's
+ * built-in keccak-256, and names are normalized with
+ * @adraffy/ens-normalize, the same library web3.js used for it.
+ *
+ * We now also ask the resolver for the ETH address via viem. Look up the
+ * registry owner only when that record is missing, to distinguish a registered
+ * name with no wallet from an unregistered one.
+ *
+ * ------------------------------------------------------------------------ */
+
 'use strict';
 
 const crypto = require('node:crypto');
@@ -5,6 +25,8 @@ const { ens_normalize } = require('@adraffy/ens-normalize');
 
 // Ethereum Keccak and SHA3-256 have different padding. Some OpenSSL builds omit Keccak.
 const hasKeccak = crypto.getHashes().includes('keccak-256');
+// ENS combines the raw 32-byte hashes of successive labels. EIP-55 needs hex digits
+// instead, since it uses one digit of the hash to decide the case of each letter.
 const keccak256 = (data, encoding = 'buffer') => crypto.hash('keccak-256', data, encoding);
 
 /** The ENS registry contract, at the same address on mainnet since 2020. */

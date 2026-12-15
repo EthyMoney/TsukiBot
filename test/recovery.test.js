@@ -6,6 +6,8 @@ const { convertAmount } = require('../src/ai-tools');
 const { confirmation, confirm, normalizedLink, csv } = require('../src/personal');
 const { dispatch } = require('../src/dispatcher');
 
+// Symbols, names and even ranks can collide. Use synthetic assets so a change in
+// today's market rankings can't make the original failure disappear from the test.
 test('stable choices survive ticker collisions, including a rank-like ticker', () => {
   const top = { id: 'alpha', name: 'Alpha', symbol: 'A', market_cap_rank: 1 };
   const tail = { id: 'beta', name: 'Beta', symbol: 'a' };

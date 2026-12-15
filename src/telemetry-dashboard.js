@@ -220,8 +220,8 @@ function createDashboard({
 
   /* ---- token store ------------------------------------------------------ */
 
-  const sessions = new Map();
-  const tokens = new Map(); // token -> expiry (epoch ms)
+  const sessions = new Map(); // browser cookie -> expiry (epoch ms)
+  const tokens = new Map(); // sign-in code -> login deadline and session lifetime
 
   function purgeExpired(now = Date.now()) {
     for (const [key, expiry] of sessions) if (expiry <= now) sessions.delete(key);
@@ -239,8 +239,9 @@ function createDashboard({
   /**
    * Creates a sign-in token. The caller puts it in a link such as
    * http://127.0.0.1:8090/dash?token=<token>.
-   * @param {number} [ttlMs] lifetime; defaults to DEFAULT_TOKEN_TTL_MS
-   * @returns {{ token: string, expiresAt: number }} expiresAt is epoch milliseconds
+   * @param {number} [ttlMs] browser session lifetime, defaults to DEFAULT_TOKEN_TTL_MS
+   * @returns {{ token: string, expiresAt: number }} sign-in deadline in epoch milliseconds,
+   *   at most five minutes from now even for a longer browser session
    */
   function mintToken(ttlMs = DEFAULT_TOKEN_TTL_MS) {
     purgeExpired();
@@ -264,6 +265,8 @@ function createDashboard({
     return tokens.size + sessions.size;
   }
 
+  // Consume the link before handing out a separate cookie. A copy of the original
+  // URL is then useless even while the browser session is still active.
   function redeem(token) {
     purgeExpired();
     const entry = tokens.get(token);

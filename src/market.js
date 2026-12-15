@@ -1,3 +1,14 @@
+/* ------------------------------------------------------------------------
+ *
+ *                       TsukiBot - src/market.js
+ *
+ * Shared by the price commands, portfolios and alerts. A coin can be in
+ * the full CoinGecko listing without having a price in the market cache.
+ * Finding the right coin and deciding whether to use its price are two
+ * separate steps.
+ *
+ * ------------------------------------------------------------------------ */
+
 'use strict';
 
 const { formatUsd, numberWithCommas } = require('./util/format');
@@ -6,6 +17,8 @@ function validPrice(value) {
   return Number.isFinite(value) && value > 0;
 }
 
+// Reading an old quote from disk or fetching it again doesn't make it any newer.
+// Use our fetch time only if the provider left its timestamp out altogether.
 function observed(coin, fallback = 0) {
   if (coin?.last_updated != null) {
     const reported = Date.parse(coin.last_updated);
@@ -19,6 +32,9 @@ function fresh(coin, fallback, age, now = Date.now()) {
   return validPrice(coin?.current_price) && time > 0 && time <= now + 60000 && now - time <= age;
 }
 
+// A successful HTTP response can still leave us with half the market. Check BTC and ETH
+// on the first load too. Cap the old size at the configured page count so deliberately
+// lowering CG_MAX_PAGES doesn't cause every subsequent refresh to be rejected.
 function validateSnapshot(rows, previousSize, maxPages, age, now = Date.now()) {
   const floor = Math.min(previousSize, maxPages * 250) * 0.7;
   if (
@@ -38,6 +54,13 @@ function validateSnapshot(rows, previousSize, maxPages, age, now = Date.now()) {
   }
 }
 
+/**
+ * Finds a coin's CoinGecko id in the full listing, without spending a credit.
+ *
+ * The market cache comes first so a row with a price wins over the bare listing for
+ * the same id. Keep all the matches for a ticker though, since someone setting an
+ * alert needs to be able to pick which one they meant.
+ */
 function indexAssets(markets, listing) {
   const byId = new Map(),
     symbols = new Map(),
@@ -61,12 +84,17 @@ function indexAssets(markets, listing) {
       .toLowerCase()
       .trim();
     if (!q) return [];
+    // Autocomplete gives us an exact id. For typed input, an exact symbol wins over a
+    // name or rank (even numbers can be tickers). A substring match here would send
+    // "bit" to some random token.
     if (q.startsWith('id:')) return [byId.get(q.slice(3))].filter(Boolean);
     return symbols.get(q) || names.get(q) || [byId.get(q) || ranks.get(q)].filter(Boolean);
   }
   return { byId, matches };
 }
 
+// Keep the coin, its price and its timestamp together when a list overflows Discord's
+// message limit. Repeat the header so each follow-up still says which currency it uses.
 function quotePages(header, rows, limit = 2000) {
   const pages = [];
   let page = header;
@@ -82,6 +110,7 @@ function quotePages(header, rows, limit = 2000) {
   return pages;
 }
 
+// Fixed decimal places can make a perfectly good price look like zero on tiny coins.
 function money(n) {
   if (!Number.isFinite(n)) return 'n/a';
   if (n === 0) return '$0';
@@ -93,6 +122,9 @@ function row(symbol, price, change) {
   return '• **' + symbol.replace(/[\r\n`*_]/g, '').slice(0, 160) + '**  ' + money(price) + '  (' + percent + ')';
 }
 
+// /price uses the same ccxt ticker shape across all six exchanges. Pick a default only
+// when the caller left the quote currency blank. A USD pair and a USDT pair can trade
+// at different prices, so quietly retrying with the other one gives the wrong answer.
 async function exchangeQuote(client, venue, base, vs) {
   base = base.trim().toUpperCase();
   const quote =
@@ -101,6 +133,8 @@ async function exchangeQuote(client, venue, base, vs) {
   if (![base, quote].every((c) => /^[A-Z0-9]{1,24}$/.test(c))) return null;
   let symbol = base + '/' + quote;
   if (venue === 'bitmex') {
+    // Figure out the current contract code from the listed markets. The quarterly codes
+    // change every three months. Prefer the perpetual, then the nearest unexpired future.
     const markets = Object.values(await client.loadMarkets()).filter(
       (m) =>
         m.base === base && m.quote === quote && m.active !== false && (m.swap || (m.future && m.expiry > Date.now()))
