@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS tsukibot.pricealerts (
     coin_name    VARCHAR(200) NOT NULL,
     target_price NUMERIC      NOT NULL,
     direction    VARCHAR(5)   NOT NULL,   -- 'above' or 'below'
-    channel_id   VARCHAR(45),             -- fallback if the user's DMs are closed
+    channel_id   VARCHAR(45),             -- legacy only, new alerts use DM delivery
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     expires_at   TIMESTAMPTZ
 );
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS tsukibot.usage_events (
     guild_id     VARCHAR(45),             -- NULL in DMs, which is how DM usage is counted
     guild_name   VARCHAR(120),
     channel_id   VARCHAR(45),
-    params       JSONB,                   -- flattened option values, free text capped at 300 chars
+    params       JSONB,                   -- limited operational metadata and market symbols
     coins        TEXT[],                  -- tickers referenced, extracted at write time
     outcome      VARCHAR(16)  NOT NULL DEFAULT 'ok',  -- ok | error | expired
     error_kind   VARCHAR(160),            -- classified, with ids masked, so faults group

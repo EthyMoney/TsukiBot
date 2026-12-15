@@ -80,5 +80,6 @@ tags.json
 # The runtime image does not run the suite (node --test is a dev workflow), and
 # devDependencies are omitted from node_modules anyway.
 test
+test-support
 alertsTesting.js
 scheduledactiontestinhell.js

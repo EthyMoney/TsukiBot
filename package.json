@@ -69,6 +69,7 @@
     "ws": "8.23.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.5.0",
     "@eslint/eslintrc": "^3.3.7",
     "@eslint/js": "^10.0.1",
     "eslint": "^10.15.0",
