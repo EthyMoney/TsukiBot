@@ -596,7 +596,7 @@ async function getPriceCG(coins, channel, action = '-', interaction) {
   const quotes = await resolveCoinsByIds(ids);
   if (!quotes.size && (!interaction || entries.length <= 3)) {
     if (!interaction) return output.fail('No market data for these assets.');
-    return replyCoinsNotFound(interaction, channel, coins, 'cg');
+    return replyCoinsNotFound(interaction, channel, coins, interaction.commandName);
   }
   // Keep the input order, including the coins we couldn't price. A shared symbol gets
   // its full name and ID here so the user can ask for another match explicitly.
