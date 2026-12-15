@@ -148,12 +148,15 @@ async function convertAmount({ amount, from, to }, deps) {
 
   const rates = deps.forexRates() || {};
   const resolveSide = async (code) => {
-    const upper = String(code || '').trim().toUpperCase();
+    const upper = String(code || '').trim().toUpperCase().replace(/^FIAT:/, '');
+    if (upper === 'USD') return { kind: 'fiat', code: upper, usd_price: 1 };
     if (!upper) return { error: 'missing currency' };
-    if (upper !== 'BTC' && rates[upper]) {
+    if (upper !== 'BTC' && Number.isFinite(rates[upper]) && rates[upper] > 0) {
       return { kind: 'fiat', code: upper, usd_price: 1 / rates[upper] };
     }
+    if (/^fiat:/i.test(code)) return { error: 'Unavailable fiat currency' };
     const coin = await deps.resolveCoin(code);
+    if (coin && deps.isFresh && !deps.isFresh(coin)) return { error: 'Conversion paused until market prices refresh.' };
     if (!coin || coin.current_price == null) return { error: `no price found for "${code}"` };
     return { kind: 'coin', code: (coin.symbol || '').toUpperCase(), name: coin.name, usd_price: coin.current_price };
   };
@@ -162,6 +165,8 @@ async function convertAmount({ amount, from, to }, deps) {
   if (source.error) return source;
   if (target.error) return target;
 
+  if (![source.usd_price, target.usd_price].every(n => Number.isFinite(n) && n > 0) ||
+      !Number.isFinite(value * source.usd_price / target.usd_price)) return { error: 'No valid conversion price available.' };
   return {
     amount: value,
     from: { ...source, usd_price: sig(source.usd_price) },

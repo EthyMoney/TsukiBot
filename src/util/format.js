@@ -72,6 +72,7 @@ function abbreviateNumber(num, fixed) {
  */
 function formatUsd(value) {
   if (value == null || isNaN(value)) return 'n/a';
+  if (value !== 0 && Math.abs(value) < 1e-8) return '$' + Number(Number(value).toPrecision(6));
   if (value >= 1) return '$' + numberWithCommas(Number(value).toFixed(2));
   return '$' + trimDecimalPlaces(Number(value).toFixed(8));
 }

@@ -86,10 +86,11 @@ async function requestJson(path, apiConfig, fetchImpl) {
   }
 }
 
-function getTokenAndNetwork(searchResult, contractAddress) {
-  const normalizedAddress = contractAddress.toLowerCase();
+function getTokenAndNetwork(searchResult, contractAddress, requestedNetwork) {
+  const normalize = address => /^0x[\da-f]{40}$/i.test(address) ? address.toLowerCase() : address;
+  const normalizedAddress = normalize(contractAddress);
   const tokens = (searchResult.included || []).filter(item =>
-    item.type === 'token' && item.attributes?.address?.toLowerCase() === normalizedAddress
+    item.type === 'token' && normalize(item.attributes?.address) === normalizedAddress
   );
 
   if (tokens.length === 0) return null;
@@ -105,7 +106,7 @@ function getTokenAndNetwork(searchResult, contractAddress) {
 
       const network = relationships.network?.data?.id ||
         token.id.substring(0, token.id.length - token.attributes.address.length - 1);
-      if (!network) continue;
+      if (!network || (requestedNetwork && network !== requestedNetwork)) continue;
 
       candidates.push({
         network: network,
@@ -119,14 +120,14 @@ function getTokenAndNetwork(searchResult, contractAddress) {
   return candidates[0] || null;
 }
 
-async function lookupWithApiConfig(contractAddress, apiConfig, fetchImpl) {
+async function lookupWithApiConfig(contractAddress, apiConfig, fetchImpl, network) {
   const encodedAddress = encodeURIComponent(contractAddress);
   const searchResult = await requestJson(
     getOnchainPath(apiConfig, `/search/pools?query=${encodedAddress}&include=base_token%2Cquote_token`),
     apiConfig,
     fetchImpl
   );
-  const match = getTokenAndNetwork(searchResult, contractAddress);
+  const match = getTokenAndNetwork(searchResult, contractAddress, network);
   if (!match) {
     throw new CoinGeckoOnchainError('No active CoinGecko onchain pool was found for that contract address.', 404);
   }
@@ -173,13 +174,13 @@ async function lookupOnchainToken(contractAddress, options = {}) {
 
   const apiConfig = options.apiConfig || getApiConfig(options.keys);
   try {
-    return await lookupWithApiConfig(contractAddress, apiConfig, fetchImpl);
+    return await lookupWithApiConfig(contractAddress, apiConfig, fetchImpl, options.network);
   }
   catch (err) {
     const canUseKeylessFallback = (err.status === 401 || err.status === 403) &&
       apiConfig.baseUrl !== GECKOTERMINAL_API_BASE_URL;
     if (canUseKeylessFallback) {
-      return lookupWithApiConfig(contractAddress, getKeylessApiConfig(), fetchImpl);
+      return lookupWithApiConfig(contractAddress, getKeylessApiConfig(), fetchImpl, options.network);
     }
     throw err;
   }
