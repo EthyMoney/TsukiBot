@@ -119,7 +119,9 @@ async function finish(db, task, state) {
     await db.query(
       `UPDATE tsukibot.scheduled_posts SET last_run=NOW(), next_due=CASE
       WHEN local_time IS NOT NULL THEN
-        (((NOW() AT TIME ZONE zone)::date + 1 + local_time) AT TIME ZONE zone)
+        (((GREATEST(NOW(), next_due) AT TIME ZONE zone)::date +
+          CASE WHEN (GREATEST(NOW(), next_due) AT TIME ZONE zone)::time >= local_time THEN 1 ELSE 0 END
+          + local_time) AT TIME ZONE zone)
       ELSE next_due + (interval_minutes * INTERVAL '1 minute') *
         GREATEST(1,FLOOR(EXTRACT(EPOCH FROM (NOW()-next_due + INTERVAL '30 seconds'))/(interval_minutes*60))::int+1)
       END WHERE job_id=$1`,
