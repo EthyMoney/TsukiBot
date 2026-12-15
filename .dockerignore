@@ -7,8 +7,8 @@
 # ---------------------------------------------------------------------------
 
 # --- secrets / credentials: never in an image layer -------------------------
-# common/ is bind-mounted by docker-compose.yml, so the container gets the real
-# files at runtime. Excluding the whole directory here means keys.api (bot
+# Compose mounts the cache volume and the keys.api secret separately at
+# runtime. Excluding the whole directory here means keys.api (bot
 # token, DB password, CMC/CG/Finnhub keys) cannot end up in a pushed image even
 # by accident. The two entries under it are redundant but kept as signposts.
 common
@@ -64,8 +64,8 @@ metaProcess.json
 # ~55 saved chart screenshots; the container recreates
 # chartscreens/generated-charts/ itself.
 chartscreens
-# Per-server tag data. Written and rebuilt at runtime; bind-mount it from the
-# host if you want it to survive a rebuild.
+# Old server tags can be imported once into PostgreSQL. Keep the original
+# tags.json out of the image even after the migration.
 tags.json
 
 # --- images -----------------------------------------------------------------

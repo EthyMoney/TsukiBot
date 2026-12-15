@@ -1,4 +1,17 @@
-# For existing volumes apply docs/testing.md before switching the login.
+# ---------------------------------------------------------------------------
+#  TsukiBot + PostgreSQL
+#
+#  Quick start for a fresh volume
+#    1. Fill in common/keys.api (see "docs/How to set up keys file.txt").
+#    2. In a .env file next to this file set both passwords.
+#         POSTGRES_PASSWORD=<same value as the "tsukibot" field in keys.api>
+#         POSTGRES_ADMIN_PASSWORD=<a separate password for the database owner>
+#    3. docker compose up -d --build
+#    4. Register slash commands once with docker compose run --rm bot npm run deploy
+#
+#  For existing volumes apply docs/testing.md before switching the login.
+#  Postgres runs the init scripts only when it finds an empty data directory.
+# ---------------------------------------------------------------------------
 services:
   bot:
     build:
@@ -8,12 +21,18 @@ services:
         APP_GID: ${APP_GID:-1000}
     image: tsukibot:local
     restart: unless-stopped
+    # Reap the Chromium/zygote processes the puppeteer cluster leaves behind.
+    # Node is not a good pid 1 for a process tree this busy.
     init: true
+    # Chromium's default /dev/shm of 64MB is not enough for several concurrent
+    # TradingView pages (maxConcurrency is 6).
     shm_size: "1gb"
     environment:
       NODE_ENV: production
       TZ: ${TZ:-UTC}
       TSUKIBOT_DB_ADDRESS: postgres
+      # The database owner runs the migration scripts. The bot only needs to
+      # read and write the resulting tables once Postgres is ready.
       TSUKIBOT_DB_USER: tsuki_runtime
       TSUKIBOT_SKIP_DDL: 'true'
       TSUKIBOT_FAST_ALERT_REQUESTS: ${TSUKIBOT_FAST_ALERT_REQUESTS:-0}
@@ -23,6 +42,8 @@ services:
     secrets:
       - tsuki_keys
     depends_on:
+      # The bot's pool would otherwise race the very first startup and log
+      # connection errors until the DB finishes initdb + the schema import.
       postgres:
         condition: service_healthy
   postgres:
@@ -35,6 +56,8 @@ services:
       TSUKIBOT_RUNTIME_PASSWORD: ${POSTGRES_PASSWORD:?set to the tsukibot field in keys.api}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # The numbered filenames are intentional. Upgrade the original tables
+      # before granting the runtime login access to the new ones.
       - ./docs/base.sql:/docker-entrypoint-initdb.d/10-tsukibot-schema.sql:ro
       - ./docs/schema-additions.sql:/docker-entrypoint-initdb.d/20-additions.sql:ro
       - ./src/schema.sql:/docker-entrypoint-initdb.d/30-upgrade.sql:ro

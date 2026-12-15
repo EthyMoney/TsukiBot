@@ -1,4 +1,4 @@
--- Apply with psql as the migration administrator, after both schema files.
+-- Apply with psql as the migration administrator, after the schema scripts.
 -- Supply TSUKIBOT_RUNTIME_PASSWORD only for first creation.
 \set ON_ERROR_STOP on
 \getenv runtime_password TSUKIBOT_RUNTIME_PASSWORD
@@ -9,6 +9,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   tsukibot.pricealerts, tsukibot.alert_requests, tsukibot.holdings, tsukibot.watch_assets, tsukibot.scheduled_posts,
   tsukibot.tags, tsukibot.deliveries, tsukibot.usage_events, tsukibot.feature_snapshots, tsukibot.ai_usage
   TO tsuki_runtime;
+-- Old profile rows still need to be removable through /privacy. All new
+-- watchlist entries go into watch_assets, so the bot never writes to profiles.
 GRANT SELECT, DELETE ON tsukibot.profiles TO tsuki_runtime;
 GRANT SELECT, INSERT ON tsukibot.migrations TO tsuki_runtime;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA tsukibot TO tsuki_runtime;

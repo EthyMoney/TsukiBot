@@ -13,10 +13,14 @@ ALTER TABLE tsukibot.scheduled_posts ADD COLUMN IF NOT EXISTS next_due timestamp
   ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS zone text,
   ADD COLUMN IF NOT EXISTS local_time time;
+-- Seed the old schedules once. Recomputing next_due on restart would move jobs that
+-- are already in the queue or waiting for a retry.
 UPDATE tsukibot.scheduled_posts SET next_due = COALESCE(date_trunc('minute', last_run) +
   interval_minutes * INTERVAL '1 minute', date_trunc('minute', NOW())) WHERE next_due IS NULL;
 ALTER TABLE tsukibot.scheduled_posts ALTER COLUMN next_due SET DEFAULT date_trunc('minute', NOW());
 
+-- A post is unique per scheduled occurrence. Price alerts leave job_id NULL so
+-- different users can receive their own DMs for the very same price crossing.
 CREATE TABLE IF NOT EXISTS tsukibot.deliveries (
   delivery_id bigserial PRIMARY KEY,
   kind text NOT NULL,
@@ -37,6 +41,9 @@ CREATE TABLE IF NOT EXISTS tsukibot.watch_assets (
   user_id text NOT NULL, coin_id text NOT NULL, symbol text NOT NULL,
   position bigserial, PRIMARY KEY(user_id,coin_id)
 );
+-- tsukibot.profiles stores each user's list as one character(1000) string like
+-- "{btc,eth,sol}". Only the first run should unpack it, or we would undo later removals.
+-- Keep the original symbol until the user resolves it to a specific CoinGecko ID.
 CREATE TABLE IF NOT EXISTS tsukibot.migrations (name text PRIMARY KEY);
 WITH first_run AS (
   INSERT INTO tsukibot.migrations VALUES ('watch_assets') ON CONFLICT DO NOTHING RETURNING name
@@ -49,6 +56,7 @@ CREATE TABLE IF NOT EXISTS tsukibot.tags (
   guild_id text NOT NULL, name text NOT NULL, author_id text, link text NOT NULL,
   PRIMARY KEY(guild_id, name)
 );
+-- Reservations count towards the UTC day's budget even while a request is in flight.
 CREATE TABLE IF NOT EXISTS tsukibot.ai_usage (
   id bigserial PRIMARY KEY, owner_id text, created_at timestamptz NOT NULL DEFAULT now(),
   estimate numeric NOT NULL, settled boolean NOT NULL DEFAULT false

@@ -81,6 +81,10 @@ RUN apt-get update \
 #  a normal user; the namespace sandbox then does the containment instead of
 #  --no-sandbox. Use a host that permits sandboxed Chromium. The cache is a
 #  separate named volume and secrets are mounted read-only at runtime.
+#
+#  Default 1000 matches the usual first login account. The stock `node` account
+#  is removed first because it already occupies uid/gid 1000 in this base image.
+# ---------------------------------------------------------------------------
 ARG APP_UID=1000
 ARG APP_GID=1000
 RUN userdel -r node 2>/dev/null || true; \
@@ -102,7 +106,12 @@ COPY --chown=tsuki:tsuki package.json package-lock.json puppeteer.config.cjs ./
 RUN npm ci --omit=dev --no-audit --no-fund \
     && npm cache clean --force
 
-# Credential and data directories are excluded from the build context.
+# Everything the .dockerignore does not exclude. Note what is NOT here:
+# common/ (secrets + runtime state) and stuff/ (local working files).
+# common/keys.api is never baked into a layer. Compose supplies it at runtime.
 COPY --chown=tsuki:tsuki . .
 
+# Chart server (127.0.0.1:8080) and prices API (127.0.0.1:3330) bind to
+# loopback on purpose. They are reachable from inside this container only and
+# are deliberately NOT EXPOSEd/published.
 CMD ["node", "main.js"]
