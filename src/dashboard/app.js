@@ -1174,7 +1174,7 @@
         stat('Stale', fmtInt(sc.stale), { tone: n0(sc.stale) > 0 ? 'warn' : null, title: 'Not run within twice its interval' })
       ], [
         h('div', null, win + fmtInt(act.schedules_created) + ' created' + sep + fmtInt(act.schedules_deleted) + ' deleted'),
-        h('div', null, fmtInt(act.posts_run) + ' posts run' + sep, toned(act.posts_failed, 'failed', 'bad')),
+        h('div', null, fmtInt(act.posts_run) + ' posts sent' + sep, toned(act.posts_failed, 'failed attempts', 'bad')),
         sc.latest_run ? h('div', null, 'Last post ran ' + fmtRelative(sc.latest_run)) : null
       ]),
       featureGroup('Watchlists', [
@@ -1670,7 +1670,7 @@
 
     // Charts
     root.appendChild(panel('Burn-down: ' + MONTHS[mo - 1] + ' ' + y + ' (budget ' + fmtInt(budget) + ')', chartBox('cr-burn', 'tall'),
-      h('p', { class: 'legend-note' }, 'Solid: cumulative credits spent. Dotted: even pace to the budget. Dashed: projection at the trailing 7-day average rate, band = ±1 standard deviation of those 7 days × remaining days.')));
+      h('p', { class: 'legend-note' }, 'Solid line shows estimated credits from recorded requests. Dotted: even pace to the budget. Dashed: projection at the trailing 7-day average rate, band = ±1 standard deviation of those 7 days × remaining days.')));
     root.appendChild(panel('Credits per day by endpoint', byDayEndpoint.length ? chartBox('cr-endpoints') : emptyState('No CoinGecko calls in this window.')));
 
     // Endpoint table
@@ -1890,7 +1890,7 @@
     { id: 'activity', label: 'Activity', render: renderActivity },
     { id: 'errors', label: 'Errors', render: renderErrors },
     { id: 'growth', label: 'Growth', render: renderGrowth },
-    { id: 'credits', label: 'Credits', render: renderCredits },
+    { id: 'credits', label: 'Estimated credits', render: renderCredits },
     { id: 'funnel', label: 'Funnel', render: renderFunnel },
     { id: 'events', label: 'Events', render: renderEvents }
   ];

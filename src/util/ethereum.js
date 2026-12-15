@@ -9,15 +9,25 @@
  * web3.js was archived by its maintainers in March 2025 and pins zod 3, which
  * has an advisory that is only fixed in zod 4 (GHSA-mrhx-c7xc-m3w5), so the
  * whole web3 tree would have stayed flagged for good. Hashing uses Node's
- * built-in keccak-256 (OpenSSL 3.2+), and names are normalized with
+ * built-in keccak-256, and names are normalized with
  * @adraffy/ens-normalize, the same library web3.js used for it.
+ *
+ * We now also ask the resolver for the ETH address via viem. Look up the
+ * registry owner only when that record is missing, to distinguish a registered
+ * name with no wallet from an unregistered one.
  *
  * ------------------------------------------------------------------------ */
 
 'use strict';
 
-const crypto = require('crypto');
+const crypto = require('node:crypto');
 const { ens_normalize } = require('@adraffy/ens-normalize');
+
+// Ethereum Keccak and SHA3-256 have different padding. Some OpenSSL builds omit Keccak.
+const hasKeccak = crypto.getHashes().includes('keccak-256');
+// ENS combines the raw 32-byte hashes of successive labels. EIP-55 needs hex digits
+// instead, since it uses one digit of the hash to decide the case of each letter.
+const keccak256 = (data, encoding = 'buffer') => crypto.hash('keccak-256', data, encoding);
 
 /** The ENS registry contract, at the same address on mainnet since 2020. */
 const ENS_REGISTRY = '0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e';
@@ -27,14 +37,6 @@ const OWNER_SELECTOR = '02571be3';
 
 /** How long an ENS lookup may take before the caller gets an error instead of a hung reply. */
 const RPC_TIMEOUT_MS = 10000;
-
-/**
- * @param {string|Buffer} data a string is hashed as UTF-8
- * @returns {Buffer}
- */
-function keccak256(data) {
-  return crypto.createHash('keccak-256').update(data).digest();
-}
 
 /**
  * Parses a 0x-prefixed hex quantity, as JSON-RPC returns block numbers.
@@ -55,7 +57,7 @@ function hexToNumber(hex) {
  */
 function checksum(hex) {
   const lower = hex.toLowerCase();
-  const hash = keccak256(lower).toString('hex');
+  const hash = keccak256(lower, 'hex');
   let out = '0x';
   for (let i = 0; i < 40; i++) {
     out += parseInt(hash[i], 16) >= 8 ? lower[i].toUpperCase() : lower[i];
@@ -124,7 +126,20 @@ async function getEnsOwner(rpcUrl, name, fetchImpl = fetch) {
   return checksum(body.result.slice(-40));
 }
 
+/** Resolve the wallet address for a balance query. The registry owner can be a different account. */
+async function resolveEns(rpcUrl, name) {
+  const { createPublicClient, http } = require('viem');
+  const { mainnet } = require('viem/chains');
+  const client = createPublicClient({
+    chain: mainnet, transport: http(rpcUrl, { timeout: RPC_TIMEOUT_MS, retryCount: 0 }),
+    ccipRead: false
+  });
+  return client.getEnsAddress({ name: ens_normalize(name) });
+}
+
 module.exports = {
+  hasKeccak,
+  resolveEns,
   ENS_REGISTRY,
   getEnsOwner,
   hexToNumber,

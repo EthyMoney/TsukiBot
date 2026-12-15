@@ -114,7 +114,7 @@ test('scheduled CoinGecko work stays inside the demo quota', () => {
     'quota at worst, leaving too little headroom for user commands');
 });
 
-test('alerts cost nothing when every watched coin is in the cache', () => {
+test('ordinary alerts cost nothing when every watched coin is in the cache', () => {
   // The normal case, and the whole point of following the cache: an alert on a top-1,000 coin
   // spends no credits at all. A regression here would be invisible until the quota ran out.
   const scanStart = mainSource.indexOf('async function runPriceAlertScan');
@@ -125,15 +125,12 @@ test('alerts cost nothing when every watched coin is in the cache', () => {
   assert.match(scanBody, /if \(uncached\.length > 0 && Date\.now\(\) - lastAlertLiveFetch >= ALERT_UNCACHED_INTERVAL_MS\)/,
     'the fetch must be conditional on there being uncached coins, not run on a bare timer');
 
-  // The request must cover only the uncached ids. Sending every watched coin would charge for
-  // prices the cache already had.
-  assert.ok(scanBody.includes('uncached.slice(i, i + CHUNK_SIZE)'),
-    'the live fetch should request only the uncached coins');
-  assert.ok(!scanBody.includes('coinIds.slice(i, i + CHUNK_SIZE)'),
-    'the live fetch must not request every watched coin');
+  assert.ok(scanBody.includes('batches.push({ ids: uncached })'));
+  assert.ok(scanBody.includes('jobs.reserveAlertRequest'));
+  assert.ok(mainSource.includes('TSUKIBOT_FAST_ALERT_REQUESTS || 0'));
 });
 
-test('price alerts cannot fall back to a per-minute live fetch', () => {
+test('ordinary price alerts cannot fall back to a per-minute live fetch', () => {
   // The scan runs every minute. Any path that fetches on something other than the interval puts
   // the cost straight back to 1,440 a day, which is more than four times the daily budget.
   const scanStart = mainSource.indexOf('async function runPriceAlertScan');
@@ -161,8 +158,7 @@ test('slow-moving endpoints are cached rather than fetched per command', () => {
     '/search/trending must be served from a TTL cache');
 });
 
-test('every CoinGecko request is recorded, so spend is measured rather than estimated', () => {
-  // cgFetch is the only place requests are made, which is what makes the accounting exact.
+test('CoinGecko requests record attempt counts for usage estimates', () => {
   const fetchStart = mainSource.indexOf('async function cgFetch');
   assert.notEqual(fetchStart, -1, 'cgFetch not found');
   const fetchBody = mainSource.slice(fetchStart, fetchStart + 2000);

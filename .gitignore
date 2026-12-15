@@ -31,3 +31,6 @@ common/msg_id
 common/serverPerms.json
 common/puppeteer-cache
 common/cgCache.json
+common/metadata.partial.json
+common/*.json.bad-*
+common/*.json.*.tmp

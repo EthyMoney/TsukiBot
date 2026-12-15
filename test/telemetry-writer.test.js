@@ -58,6 +58,23 @@ function commandInteraction(name, { userId = 'u1', options = [] } = {}) {
   };
 }
 
+test('private parameters and pending searches stay out of stored events', async () => {
+  const pool = await freshPool();
+  const marker = 'sensitive-content-0123456789';
+  for (const command of ['alert','portfolio','ask','translate','eth','tbpa-add','tag']) {
+    const options = ['text','question','amount','price','coin','link','query'].map(name => ({ name, value: marker, type:3 }));
+    telemetry.recordCommand(commandInteraction(command, { options }), { error:new Error(marker) });
+  }
+  telemetry.recordSystemEvent('coin-not-found',{params:{query:marker, unexpected:marker}});
+  telemetry.recordSystemEvent('alert-fired',{params:{target:marker, symbol:marker},coins:[marker]});
+  telemetry.recordAutocomplete({user:{id:'u2'},commandName:'cg',options:{getFocused:()=>({name:'coin',value:marker})}});
+  await telemetry.forget('u2');
+  assert.equal(telemetry.getWriterStats().pendingAutocomplete,0);
+  await telemetry.flush();
+  assert.ok(pool.calls.length);
+  assert.ok(!JSON.stringify(pool.calls).includes(marker));
+});
+
 test('a recorded command reaches the database with its fields intact', async () => {
   const pool = await freshPool();
 
@@ -179,8 +196,8 @@ test('the keystrokes of one search collapse into a single row', async (t) => {
 
   assert.equal(rowsInInsert(pool.calls[0]), 1, 'seven keystrokes must produce one row');
   const { values } = pool.calls[0];
-  assert.equal(values[telemetry.COLUMNS.indexOf('params')], '{"query":"bitcoin","option":"coin"}',
-    'the row should hold the finished query, not a prefix');
+  assert.equal(values[telemetry.COLUMNS.indexOf('params')], '{"option":"coin"}',
+    'autocomplete must not persist search text');
   assert.equal(values[telemetry.COLUMNS.indexOf('event_type')], 'autocomplete');
 });
 

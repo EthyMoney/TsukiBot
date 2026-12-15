@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { ENS_REGISTRY, getEnsOwner, hexToNumber, isAddress, namehash } = require('../src/util/ethereum');
+const { ENS_REGISTRY, getEnsOwner, hasKeccak, hexToNumber, isAddress, namehash } = require('../src/util/ethereum');
 
 /* --------------------------------------------
 
@@ -12,6 +12,10 @@ const { ENS_REGISTRY, getEnsOwner, hexToNumber, isAddress, namehash } = require(
     namehash does not fail loudly: it just makes every ENS name look unregistered.
 
   -------------------------------------------- */
+
+test('the Node runtime exposes Ethereum Keccak-256', () => {
+  assert.ok(hasKeccak, 'Install an official Node 26 LTS build with keccak-256');
+});
 
 test('namehash matches the EIP-137 vectors', () => {
   assert.equal(namehash(''), '0x' + '0'.repeat(64));

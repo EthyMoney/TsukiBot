@@ -1,0 +1,59 @@
+name: Verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['26.13.0', '26']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - if: matrix.node == '26'
+        run: npm audit --omit=dev --audit-level=high
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: tsuki_ci
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - run: npm ci --ignore-scripts
+      - run: node --test test/storage.test.js
+        env:
+          TSUKIBOT_TEST_DB: postgres://postgres:ci-only@localhost:5432/tsuki_ci
+      - run: |
+          psql -v ON_ERROR_STOP=1 -f docs/runtime.sql
+          PGPASSWORD=runtime psql -U tsuki_runtime -v ON_ERROR_STOP=1 -c 'SELECT COUNT(*) FROM tsukibot.deliveries'
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: ci-only
+          PGDATABASE: tsuki_ci
+          TSUKIBOT_RUNTIME_PASSWORD: runtime
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t tsuki:test .
+      - run: |
+          docker run --rm tsuki:test node --check main.js
+          docker run --rm -v "$PWD/test/ethereum.test.js:/app/test/ethereum.test.js:ro" tsuki:test node --test test/ethereum.test.js
+          docker run --rm tsuki:test node -e "for (const m of ['discord.js','ccxt','./src/jobs','./src/util/ethereum','./deploy-commands','puppeteer-cluster']) require(m); if (!process.getuid()) process.exit(1)"
+          docker run --rm tsuki:test chromium --version

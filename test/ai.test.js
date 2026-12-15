@@ -296,6 +296,12 @@ test('alert context searches the news and keeps at most one verified source', as
   const result = await ai.writeAlertContext(client, {
     name: 'Ethereum', symbol: 'ETH', direction: 'above', target: 2300, price: 2301, facts: 'x', marketFacts: 'y'
   });
+  const second = fakeClient([{ content }]);
+  await ai.writeAlertContext(second, {
+    name: 'Ethereum', symbol: 'ETH', direction: 'below', target: 2400, price: 2301, facts: 'x', marketFacts: 'y'
+  });
+  assert.deepEqual(second.requests[0].messages, client.requests[0].messages);
+  assert.doesNotMatch(JSON.stringify(client.requests[0].messages), /2300|2400|above|below/);
   assert.equal(client.requests[0].tools[0].type, 'web_search_20260209');
   assert.equal(result.text, 'ETH broke $2,300 as the whole market rallied 3%.');
   assert.deepEqual(result.sources, [{ title: 'A', url: 'https://a.example/1' }]);

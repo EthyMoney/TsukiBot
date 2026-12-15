@@ -14,7 +14,7 @@ const pc = require('picocolors');
 // apiConfig is { baseUrl, headers } as produced by getCGRestConfig() in main.js. Passing it in keeps
 // this module free of any key handling of its own while still getting the demo/pro rate limit —
 // without it, this call was the one part of the refresh path still going out unauthenticated.
-var update = async (apiConfig) => {
+var update = async (apiConfig, fetchImpl = fetch) => {
   const baseUrl = (apiConfig && apiConfig.baseUrl) || 'https://api.coingecko.com/api/v3';
   // CoinGecko returns 403 without a descriptive User-Agent.
   const headers = {
@@ -23,9 +23,9 @@ var update = async (apiConfig) => {
     ...((apiConfig && apiConfig.headers) || {})
   };
 
-  let data, tickers = [];
+  let data;
   try {
-    const response = await fetch(baseUrl + '/coins/list?include_platform=false', { headers });
+    const response = await fetchImpl(baseUrl + '/coins/list?include_platform=false', { headers });
 
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
@@ -33,8 +33,8 @@ var update = async (apiConfig) => {
 
     data = await response.json();
 
-    for (const value of data) {
-      tickers.push(value.symbol.toUpperCase());
+    if (!Array.isArray(data) || !data.length || data.some(c => !c?.id || !c.symbol || !c.name)) {
+      throw new Error('Invalid asset list');
     }
   } catch (err) {
     console.log(pc.red(`Unable to grab list of all CG coins: ${err.message}`));
@@ -42,10 +42,12 @@ var update = async (apiConfig) => {
     // undefined, and JSON.stringify(undefined) returns undefined, which makes writeFileSync throw.
     return false;
   }
-
   // Write the identification JSON to file
-  await fs.promises.writeFile('./common/coinsCG.json', JSON.stringify(data));
-  await fs.promises.writeFile('./common/coinsCGtickers.json', JSON.stringify(tickers));
+  // Keep the last good list available to autocomplete until the whole replacement is ready.
+  const file = './common/coinsCG.json';
+  const temp = file + '.' + process.pid + '.tmp';
+  await fs.promises.writeFile(temp, JSON.stringify(data));
+  await fs.promises.rename(temp, file);
   return true;
 };
 

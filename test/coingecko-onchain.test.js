@@ -261,6 +261,12 @@ test('lookupOnchainToken: rejects a bad address before making any request', asyn
   assert.equal(fetchImpl.calls.length, 0);
 });
 
+test('an explicit chain overrides the highest liquidity match', async () => {
+  const fetchImpl = createFetchStub([jsonResponse(searchPoolsFixture()),jsonResponse(tokenFixture())]);
+  const token = await lookupOnchainToken(ADDRESS, {fetchImpl, network:'eth'});
+  assert.equal(token.network,'eth');
+});
+
 test('lookupOnchainToken: normalizes a successful two-call lookup', async () => {
   const fetchImpl = createFetchStub([
     jsonResponse(searchPoolsFixture()),

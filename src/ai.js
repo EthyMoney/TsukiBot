@@ -220,6 +220,7 @@ async function createMessage(client, params) {
   for (let continuation = 0; ; continuation++) {
     response = await client.beta.messages.create(requestParams({ ...params, messages }));
     usages.push(response.usage);
+    require('./ai-budget').observe(response.usage);
     allContent.push(...(response.content || []));
     if (response.stop_reason !== 'pause_turn' || continuation >= MAX_PAUSE_CONTINUATIONS) break;
     messages = [...messages, { role: 'assistant', content: response.content }];
@@ -541,6 +542,7 @@ async function answerQuestion(client, question, tools) {
 
   for await (const message of runner) {
     usages.push(message.usage);
+    require('./ai-budget').observe(message.usage);
     allContent.push(...(message.content || []));
     for (const block of message.content || []) {
       if (block.type === 'tool_use' || block.type === 'server_tool_use') toolCalls.push(block.name);
@@ -574,7 +576,7 @@ const ALERT_CONTEXT_SYSTEM = 'You add one line of context to a crypto price aler
 
 /**
  * @param {object} client
- * @param {{name: string, symbol: string, direction: string, target: number, price: number,
+ * @param {{name: string, symbol: string, price: number,
  *   facts: string, marketFacts: string}} alert
  * @returns {Promise<{text: string, sources: Array<{title: string, url: string}>, usage: object}>}
  */
@@ -586,7 +588,7 @@ async function writeAlertContext(client, alert) {
     tools: [webSearchTool(2)],
     messages: [{
       role: 'user',
-      content: `${alert.name} (${alert.symbol}) just crossed ${alert.direction} a price alert at $${alert.target}; it is now $${alert.price}.\n\n` +
+      content: `Discuss only public market activity for ${alert.name} (${alert.symbol}), now $${alert.price}.\n\n` +
         `${alert.name} figures:\n${alert.facts}\n\nWider market:\n${alert.marketFacts}`
     }]
   });

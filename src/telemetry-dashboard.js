@@ -10,7 +10,7 @@
  *
  * Design:
  *
- *   1. Owner-only. Nothing is served without a token (except /healthz).
+ *   1. Only owners and data admins can mint login codes. Health probes are public.
  *      Tokens are random 128-bit values minted on demand by the caller - in
  *      practice the /usage dashboard subcommand, which already sits behind
  *      the bot-admin check - held in an in-memory Map with a TTL and never
@@ -25,11 +25,8 @@
  *
  *   3. Loopback by default. start() binds 127.0.0.1 like the chart and price
  *      servers in main.js, so only a browser on the bot's host - or an SSH
- *      tunnel (ssh -L 8090:127.0.0.1:8090 host) - can reach it. Docker note:
- *      a loopback bind inside a container is unreachable from the host, so
- *      in a container the app must bind 0.0.0.0 (start({ host: '0.0.0.0' }))
- *      and docker-compose should publish the port host-loopback-only as
- *      "127.0.0.1:8090:8090". The token gate is what keeps that publish safe.
+ *      tunnel (ssh -L 8090:127.0.0.1:8090 host) - can reach it. Remote
+ *      access needs an isolated backend behind a trusted TLS proxy.
  *
  *   4. Thin API. Every /api/usage/* route is a few lines: clamp the query
  *      parameters, flush the telemetry buffer so the page is current, run the
@@ -213,6 +210,8 @@ function createDashboard({
   reports,
   telemetry = null,
   getBudget = () => DEFAULT_BUDGET,
+  secure = false,
+  readiness = null,
   registeredCommands = [],
   log = () => { },
   logError = () => { }
@@ -221,45 +220,61 @@ function createDashboard({
 
   /* ---- token store ------------------------------------------------------ */
 
-  const tokens = new Map(); // token -> expiry (epoch ms)
+  const sessions = new Map(); // browser cookie -> expiry (epoch ms)
+  const tokens = new Map(); // sign-in code -> login deadline and session lifetime
 
   function purgeExpired(now = Date.now()) {
+    for (const [key, expiry] of sessions) if (expiry <= now) sessions.delete(key);
     for (const [token, expiresAt] of tokens) {
-      if (expiresAt <= now) tokens.delete(token);
+      if (expiresAt.login <= now) tokens.delete(token);
     }
   }
 
   function isValidToken(candidate) {
     if (typeof candidate !== 'string' || !TOKEN_PATTERN.test(candidate)) return false;
     purgeExpired();
-    return tokens.has(candidate);
+    return sessions.has(candidate);
   }
 
   /**
    * Creates a sign-in token. The caller puts it in a link such as
    * http://127.0.0.1:8090/dash?token=<token>.
-   * @param {number} [ttlMs] lifetime; defaults to DEFAULT_TOKEN_TTL_MS
-   * @returns {{ token: string, expiresAt: number }} expiresAt is epoch milliseconds
+   * @param {number} [ttlMs] browser session lifetime, defaults to DEFAULT_TOKEN_TTL_MS
+   * @returns {{ token: string, expiresAt: number }} sign-in deadline in epoch milliseconds,
+   *   at most five minutes from now even for a longer browser session
    */
   function mintToken(ttlMs = DEFAULT_TOKEN_TTL_MS) {
     purgeExpired();
     const ttl = Number(ttlMs);
     const life = Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_TOKEN_TTL_MS;
     const token = crypto.randomBytes(16).toString('hex');
-    const expiresAt = Date.now() + life;
-    tokens.set(token, expiresAt);
+    const expiresAt = Date.now() + Math.min(5 * 60000, life);
+    tokens.set(token, { login: expiresAt, life });
     return { token, expiresAt };
   }
 
   /** Invalidates every outstanding token (and so every signed-in browser). */
   function revokeTokens() {
     tokens.clear();
+    sessions.clear();
   }
 
   /** Number of unexpired tokens. */
   function tokenCount() {
     purgeExpired();
-    return tokens.size;
+    return tokens.size + sessions.size;
+  }
+
+  // Consume the link before handing out a separate cookie. A copy of the original
+  // URL is then useless even while the browser session is still active.
+  function redeem(token) {
+    purgeExpired();
+    const entry = tokens.get(token);
+    if (!entry) return null;
+    tokens.delete(token);
+    const session = crypto.randomBytes(16).toString('hex');
+    sessions.set(session, Date.now() + entry.life);
+    return session;
   }
 
   /* ---- app -------------------------------------------------------------- */
@@ -273,16 +288,22 @@ function createDashboard({
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Referrer-Policy', 'no-referrer');
 
-    if (req.path === '/healthz') {
+    if (['/healthz','/readyz','/livez'].includes(req.path)) {
       next();
       return;
     }
 
+    res.set('Cache-Control', 'no-store');
+    if (secure && req.get('x-forwarded-proto') !== 'https' && !req.secure) {
+      return res.status(403).end();
+    }
     const queryToken = first(req.query.token);
     if (queryToken !== undefined) {
-      if (isValidToken(queryToken)) {
-        const remainingMs = Math.max(1000, tokens.get(queryToken) - Date.now());
-        res.cookie(COOKIE_NAME, queryToken, {
+      const session = redeem(queryToken);
+      if (session) {
+        const remainingMs = sessions.get(session) - Date.now();
+        res.cookie(COOKIE_NAME, session, {
+          secure,
           httpOnly: true,
           sameSite: 'strict',
           path: '/',
@@ -312,9 +333,11 @@ function createDashboard({
     }
   });
 
-  app.get('/healthz', (req, res) => {
+  app.get('/livez', (req, res) => res.json({ ok: true }));
+  app.get(['/healthz','/readyz'], (req, res) => {
     res.set('Cache-Control', 'no-store');
-    res.json({ ok: true });
+    const ok = !readiness || readiness();
+    res.status(ok ? 200 : 503).json({ ok });
   });
 
   app.get('/', (req, res) => {
@@ -382,9 +405,9 @@ function createDashboard({
         res.json(body);
       } catch (err) {
         const status = err && Number.isInteger(err.status) ? err.status : 500;
-        if (status >= 500) logError(`Telemetry dashboard: ${req.method} ${req.originalUrl} failed: ${err && err.message}`, err);
+        if (status >= 500) logError(`Telemetry dashboard: ${req.method} ${req.path} failed: ${err && err.name}`, err);
         res.set('Cache-Control', 'no-store');
-        res.status(status).json({ error: (err && err.message) || 'Internal error' });
+        res.status(status).json({ error: status >= 500 ? 'Internal error' : (err?.message || 'Bad request') });
       }
     };
   }
@@ -568,10 +591,10 @@ function createDashboard({
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     const status = err && Number.isInteger(err.status) ? err.status : 500;
-    if (status >= 500) logError(`Telemetry dashboard: ${req.method} ${req.originalUrl} failed: ${err && err.message}`, err);
+    if (status >= 500) logError(`Telemetry dashboard: ${req.method} ${req.path} failed: ${err?.name}`, err);
     res.set('Cache-Control', 'no-store');
     if (req.path.startsWith('/api/')) {
-      res.status(status).json({ error: (err && err.message) || 'Internal error' });
+      res.status(status).json({ error: status >= 500 ? 'Internal error' : (err?.message || 'Bad request') });
     } else {
       res.status(status).type('text/plain').send(status === 404 ? 'Not found' : 'Internal error');
     }
@@ -638,7 +661,7 @@ function createDashboard({
     return { host: addr.address, port: addr.port };
   }
 
-  return { app, mintToken, revokeTokens, tokenCount, start, stop, address };
+  return { app, mintToken, redeem, revokeTokens, tokenCount, start, stop, address };
 }
 
 module.exports = {

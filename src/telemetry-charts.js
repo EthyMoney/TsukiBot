@@ -11,8 +11,7 @@
  *      No database, no Discord, no fonts loaded: they can be unit tested by
  *      asserting on the markup, and the same SVG could be served to a browser.
  *
- *   2. renderPng, which rasterises an SVG with sharp. sharp is already in the
- *      dependency tree (fast-average-color-node pulls it in) and renders SVG
+ *   2. renderPng, which rasterises an SVG with sharp. The renderer draws SVG
  *      text with the system fonts, which is why this does not go through the
  *      puppeteer cluster the way the portfolio card does: no page to serve, no
  *      payload stash to expire, no browser round trip, and it keeps working
@@ -1060,8 +1059,8 @@ function featuresChart({ inventory, activity = null, delta = null, days }) {
   const footer = activity
     ? `last ${days}d: ${fmt(a.alerts_created)} alerts set · ${fmt(a.alerts_fired)} fired` +
       (num(a.alerts_failed) ? ` (${fmt(a.alerts_failed)} undeliverable)` : '') +
-      ` · ${fmt(a.portfolio_sets)} holdings set · ${fmt(a.schedules_created)} schedules created · ${fmt(a.posts_run)} posts run` +
-      (num(a.posts_failed) ? ` (${fmt(a.posts_failed)} failed)` : '') +
+      ` · ${fmt(a.portfolio_sets)} holdings set · ${fmt(a.schedules_created)} schedules created · ${fmt(a.posts_run)} posts sent` +
+      (num(a.posts_failed) ? ` (${fmt(a.posts_failed)} failed attempts)` : '') +
       ` · ${fmt(a.watchlist_uses)} watchlist uses`
     : 'Standing state right now';
   return card({ title: 'What users have set up', subtitle, body: parts.join(''), footer });

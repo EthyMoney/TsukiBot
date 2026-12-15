@@ -6,13 +6,10 @@
 #  Build:  docker compose build
 #  Run:    docker compose up -d          (see docker-compose.yml)
 #
-#  Node 22 is the lowest line package.json's engines field allows
-#  ("^22.22.2 || ^24.15.0 || >=26.0.0"), so the node:22 tag must resolve to
-#  22.22.2 or newer. Bookworm (Debian 12) is the distro the author's
-#  docs/puppeteer-debian-deps.txt was written against, and it is where
-#  /usr/bin/chromium comes from.
+#  Track Node 26 LTS for native Ethereum Keccak-256.
+#  Bookworm supplies the Chromium dependencies listed below.
 # ---------------------------------------------------------------------------
-FROM node:22-bookworm-slim
+FROM node:26-bookworm-slim
 
 # ---------------------------------------------------------------------------
 #  Chromium
@@ -82,13 +79,9 @@ RUN apt-get update \
 #  user-supplied symbol from /c) and only drops it if CHROME_NO_SANDBOX=true.
 #  A sandboxed Chromium refuses to start as uid 0, so the process MUST run as
 #  a normal user; the namespace sandbox then does the containment instead of
-#  --no-sandbox. See docker-compose.yml for the matching seccomp note -- the
-#  container also has to be allowed to create user namespaces for this to work.
+#  --no-sandbox. Use a host that permits sandboxed Chromium. The cache is a
+#  separate named volume and secrets are mounted read-only at runtime.
 #
-#  APP_UID/APP_GID are build args because ./common is bind-mounted read-write
-#  (the bot rewrites metadata.json, coinsCG*.json, msg_id, cgCache.json). On a
-#  Linux host these must match the owner of ./common or those writes fail:
-#      docker compose build --build-arg APP_UID=$(id -u) --build-arg APP_GID=$(id -g)
 #  Default 1000 matches the usual first login account. The stock `node` account
 #  is removed first because it already occupies uid/gid 1000 in this base image.
 # ---------------------------------------------------------------------------
@@ -114,18 +107,11 @@ RUN npm ci --omit=dev --no-audit --no-fund \
     && npm cache clean --force
 
 # Everything the .dockerignore does not exclude. Note what is NOT here:
-# common/ (secrets + runtime state, bind-mounted by compose) and stuff/
-# (bot tokens, tsuki.pem, cloud key). common/keys.api is never baked into a
-# layer -- it arrives only via the ./common mount, so the image itself is
-# safe to push to a registry.
+# common/ (secrets + runtime state) and stuff/ (local working files).
+# common/keys.api is never baked into a layer. Compose supplies it at runtime.
 COPY --chown=tsuki:tsuki . .
-
-# The bot writes tags.json into the working directory and hmap.png into
-# chartscreens/generated-charts/ on the first heatmap run, so both must be
-# writable by the non-root user; the chown above covers them.
 
 # Chart server (127.0.0.1:8080) and prices API (127.0.0.1:3330) bind to
 # loopback on purpose. They are reachable from inside this container only and
 # are deliberately NOT EXPOSEd/published.
-
 CMD ["node", "main.js"]

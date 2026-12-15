@@ -36,45 +36,48 @@ TsukiBot  &nbsp; [![Discord Bots](https://discordbots.org/api/widget/status/5069
 + Market fear/greed index ratings
 + Biggest gainer and loser coin prices
 + Metrics for trending coins and bot usage
-+ Protection from malicious files
++ Private alert history, portfolio CSV export and data deletion
 + ....and more! Join the support server to suggest features you want to see. We are listening!
 
 <br>
 
 ## Running your own instance
 
-**With Docker (recommended):** copy your keys into `common/keys.api`, set `POSTGRES_PASSWORD` in a `.env`
-file to match the `tsukibot` value in that file, set `"dbAddress": "postgres"`, then run
-`docker compose up -d`. Postgres initializes itself from the schema in `docs/` on first start.
+Start with the [testing and upgrade guide](docs/testing.md), especially if you already have a database.
+Use a separate Discord application and database for `npm run dev`.
 
-**Manually:** you need Node 22+ and a PostgreSQL database set up from `docs/TsukiBotDB_Schema`.
-Run `npm ci`, create `common/keys.api` (see `docs/How to set up keys file.txt`), then `npm start`.
+**With Docker (recommended):** copy your keys into `common/keys.api`, set `POSTGRES_PASSWORD` in a `.env`
+file to match the `tsukibot` value in that file, and give `POSTGRES_ADMIN_PASSWORD` a different password.
+Run `docker compose up -d --build`. Postgres initializes itself on first start. For an existing database,
+follow the migration steps in the guide before switching to the restricted login.
+
+**Manually:** you need Node 26 LTS (26.13.0 or newer) and PostgreSQL 16.
+Run `npm ci`, create `common/keys.api` (see the [keys guide](docs/How%20to%20set%20up%20keys%20file.txt)), then `npm start`.
 Register the slash commands once with `npm run deploy`.
 
 A few things worth knowing:
 
 + **Chromium** is located automatically. Set `CHROME_PATH` if yours lives somewhere unusual. The
-  sandbox stays enabled; only set `CHROME_NO_SANDBOX=true` if your host truly cannot run it.
+  sandbox stays enabled. Run Chromium as an unprivileged user.
 + **A free CoinGecko demo key** makes a big difference. Put it in `keys.api` as `coingecko` (or set
-  `COINGECKO_API_KEY`) and the market cache refresh gets much faster, because the rate limit becomes
-  per-key instead of per-IP. Note that a demo key is capped at **10,000 credits per month** and one
-  request is one credit, so the bot pre-caches the top `CG_MAX_PAGES` pages (default 4 = top 1,000
-  coins) rather than all ~16,000, and fetches anything rarer on demand. `/usage credits` shows the
-  spend by endpoint against the quota.
-+ **Any key can come from the environment** instead of `keys.api`, which is what makes the Docker
-  setup work without baking secrets into an image.
-+ **Usage telemetry** records every interaction to `tsukibot.usage_events` and is read back with
-  `/usage`. The table creates itself on first start. Access is limited to the Discord application
-  owner, resolved automatically; add others with `"botAdmins": ["id", ...]` in `keys.api`. Nothing
-  is pruned automatically, so run `/usage prune` if the table ever outgrows its usefulness.
+  `COINGECKO_API_KEY`). The bot pre-caches the top `CG_MAX_PAGES` pages (default 4 = top 1,000
+  coins) every 30 minutes by default and fetches anything rarer on demand. `/usage credits` shows
+  estimated spend by endpoint against the quota. Check your CoinGecko account for billed usage.
++ **API keys** can also come from the environment. Docker mounts `keys.api` as a read-only secret.
++ **Usage telemetry** records activity in `tsukibot.usage_events` and is read back with `/usage`.
+  The application owner or team owner gets full access automatically. Add `botAdmins` for aggregate
+  reports or `dataAdmins` for sensitive reports. Set `usage.retentionDays` to expire old events,
+  or run `/usage prune` if the table ever outgrows its usefulness. Check `/usage health` for the
+  status of the bot and its delivery queue.
 + **Reports come as real charts**, with window buttons and a report menu under every reply, a
-  **browser dashboard** on `127.0.0.1:8090` (`/usage dashboard` for a sign-in link), a **weekly
+  **browser dashboard** on `127.0.0.1:8090` (`/usage dashboard` for a single-use sign-in link), a **weekly
   digest DM** with week-over-week deltas, and a **watchdog** that DMs the owner on error spikes,
   latency regressions, CoinGecko rate limiting, a credit overrun or dropped telemetry. All of it is
   configured under `"usage"` in `keys.api` (see the keys guide) and none of it needs Chromium.
 + **`/usage` is not a global command.** It deploys only to the server set as `ownerGuild` in
   `keys.api`, because a global command is visible to every server admin and to everyone in DMs no
   matter what `default_member_permissions` says. Set that field before `npm run deploy`.
++ `/privacy` explains what gets saved and how to delete your personal data.
 + `npm test` runs the unit test suite.
 
 <br>
@@ -97,4 +100,3 @@ Join the support server here: [discord.gg/TsukiBot](https://discord.gg/VWNUbR5)
 
 
 [![Discord Bots](https://discordbots.org/api/widget/506918730790600704.svg)](https://discordbots.org/bot/506918730790600704)
-
