@@ -48,6 +48,7 @@ var update = async (apiConfig, fetchImpl = fetch) => {
   const temp = file + '.' + process.pid + '.tmp';
   await fs.promises.writeFile(temp, JSON.stringify(data));
   await fs.promises.rename(temp, file);
+  return true;
 };
 
 // Note: deliberately no update() call at import time. Requiring this module used to kick off a
