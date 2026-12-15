@@ -25,13 +25,14 @@ const process = require('node:process');
 
 const CG_USER_AGENT = 'TsukiBot/1.0 (+https://github.com/EthyMoney/TsukiBot)';
 
+const telemetry = require('./src/telemetry');
+let pool, attempts = 0;
+function readKeys() {
+  const file = process.env.TSUKIBOT_KEYS_FILE || './common/keys.api';
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) : {};
+}
 function getCGRestConfig() {
-  let keys = {};
-  try {
-    keys = JSON.parse(fs.readFileSync('./common/keys.api', 'utf8'));
-  } catch {
-    // No keys file: fall through to keyless access.
-  }
+  const keys = readKeys();
   const proApiKey = process.env.COINGECKO_PRO_API_KEY || keys.coingeckoPro;
   if (proApiKey) {
     return { baseUrl: 'https://pro-api.coingecko.com/api/v3', headers: { 'x-cg-pro-api-key': proApiKey } };
@@ -45,13 +46,23 @@ function getCGRestConfig() {
 
 async function cgRequest(path) {
   const apiConfig = getCGRestConfig();
-  const res = await fetch(apiConfig.baseUrl + path, {
-    headers: { accept: 'application/json', 'user-agent': CG_USER_AGENT, ...apiConfig.headers }
-  });
-  if (!res.ok) {
-    throw new Error(`CoinGecko ${path} returned HTTP ${res.status}`);
+  const before = Date.now();
+  let status = 0;
+  try {
+    const res = await fetch(apiConfig.baseUrl + path, {
+      signal: AbortSignal.timeout(15000),
+      headers: { accept: 'application/json', 'user-agent': CG_USER_AGENT, ...apiConfig.headers }
+    });
+    status = res.status;
+    if (!res.ok) throw new Error('Metadata request failed');
+    return { data: await res.json() };
+  } finally {
+    const endpoint = path === '/coins/list' ? 'metadata-list' : 'metadata-coin';
+    const outcome = status === 429 ? 'ratelimited' : status >= 200 && status < 300 ? 'ok' : 'error';
+    const params = { endpoint,status,keyed:!!Object.keys(apiConfig.headers).length };
+    telemetry.recordSystemEvent('coingecko-call',{subcommand:endpoint, params, durationMs:Date.now()-before, outcome});
+    if (!pool) console.log('Metadata requests this run', ++attempts, status);
   }
-  return { data: await res.json() };
 }
 
 const CoinGeckoClient = {
@@ -100,7 +111,7 @@ async function collectMetadata(coin, index) {
   }
 
   // set the description re-formatted, otherwise just leave it blank if there isn't one found (the bot will handle this properly)
-  const desc = resJSON.data.description ? formatDescription(resJSON.data.description.en) : '';
+  const desc = resJSON.data.description?.en ? formatDescription(resJSON.data.description.en) : '';
   if (!desc) console.log(pc.magenta(`No description found for: ${pc.cyan(coin)} - Saving a blank description and proceeding...`));
 
   // now can assemble a new meta object for this coin and then add it to the global meta json array for writing to file later
@@ -109,7 +120,7 @@ async function collectMetadata(coin, index) {
     coin: resJSON.data.symbol.toUpperCase(),
     name: resJSON.data.name,
     slug: resJSON.data.id,
-    logo: resJSON.data.image.large,
+    logo: resJSON.data.image?.large || null,
     description: desc,
     links: resJSON.data.links
   });
@@ -152,9 +163,15 @@ function formatDescription(description) {
   }
 }
 
-//* once all of the coins have been collected and had their data formatted, this will get called to write the meta object to a file
+const checkpoint = './common/metadata.partial.json';
+function writeAtomic(file,value) {
+  const temp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(value));
+  fs.renameSync(temp,file);
+}
+
 function writeToFile() {
-  fs.writeFileSync('./common/metadata.json', JSON.stringify(meta));
+  writeAtomic('./common/metadata.json',meta);
   if (skipped.length > 0) {
     console.log(pc.yellow(`Warning: The following coins were skipped due to missing data on API at their call time: ${pc.cyan(skipped.toString())}`));
   }
@@ -174,27 +191,55 @@ async function startup() {
     cgCoinsList = await CoinGeckoClient.coins.list();
   } catch (err) {
     console.log(pc.red('Could not grab coins list: ' + err.message + '. Exiting..'));
-    process.exit(1);
+    throw err;
   }
   if (!cgCoinsList || !Array.isArray(cgCoinsList.data) || cgCoinsList.data.length === 0) {
     console.log(pc.red('Could not grab coins list, likely currently rate limited or API is down. Exiting..'));
-    process.exit(1);
+    throw new Error('No coin list');
   }
+  if (fs.existsSync(checkpoint)) {
+    const saved = JSON.parse(fs.readFileSync(checkpoint,'utf8'));
+    if (!Array.isArray(saved.data)) throw new Error('Invalid metadata checkpoint');
+    meta = saved;
+    count = meta.data.length;
+  }
+  const completed = new Set(meta.data.map(c => c.slug));
   for (let i = 0; i < cgCoinsList.data.length; i++) {
     const coinData = cgCoinsList.data[i];
+    if (completed.has(coinData.id)) continue;
     const progress = pc.green(` (${i + 1} of ${cgCoinsList.data.length})`);
     if (!coinData.id) {
       console.log(pc.yellow('NO ID FOUND [SKIPPED]') + progress);
     } else {
       console.log(pc.cyan(coinData.id) + progress);
       await collectMetadata(coinData.id, i + 1);
+      if (count > 0 && count % 25 === 0) writeAtomic(checkpoint,meta);
     }
     await sleep(queryTimeout); // Rate limiting requests to not exceed API limits
   }
+  if (!meta.data.length) throw new Error('No valid metadata');
   writeToFile();
+  if (fs.existsSync(checkpoint)) fs.unlinkSync(checkpoint);
 }
 
-// for starting when running this file directly
-startup();
-// for exporting to be imported and used in other files like the bot files
-exports.run = startup;
+async function run() {
+  fs.mkdirSync('./common',{recursive:true});
+  const keys = readKeys();
+  const host = process.env.TSUKIBOT_DB_ADDRESS || keys.dbAddress;
+  const password = process.env.TSUKIBOT_DB_PASSWORD || keys.tsukibot;
+  if (host && password) {
+    pool = new (require('pg').Pool)({ host,password,database:'tsukibot',
+      user:process.env.TSUKIBOT_DB_USER || keys.dbUser || 'bigboi', connectionTimeoutMillis:5000 });
+    telemetry.init({dbPool:pool});
+  } else console.warn('Metadata requests are only counted locally because database settings are missing.');
+  try { await startup(); }
+  finally {
+    await telemetry.shutdown();
+    await pool?.end();
+  }
+}
+if (require.main === module) run().catch(err => {
+  console.error('Metadata refresh failed',err.code || err.name);
+  process.exitCode = 1;
+});
+exports.run = run;
