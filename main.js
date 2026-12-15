@@ -80,6 +80,8 @@ const pc = require('picocolors');
 
 // Read in and initialize all files
 let keys, pairs_CG_arr, metadata, tagsJSON;
+let dbReady = false;
+const personal = require('./src/personal');
 // The full CoinGecko coin list ({id, symbol, name} for every listed coin). Refreshed twice a day
 // for one credit, and it carries no market data, which is what lets autocomplete and coin id
 // resolution cover all ~18,000 coins while the market cache holds only the top few hundred.
@@ -162,8 +164,11 @@ const registeredCommandNames = require('./deploy-commands.js').commands.map(c =>
 // A pool rather than a fresh client per command: every /tbpa* invocation used to pay TCP and auth
 // setup, connect() errors went unhandled, and any early return leaked the connection. pool.query
 // acquires and releases around each query, so there is no connection bookkeeping to get wrong.
-const conString = 'postgres://bigboi:' + keys.tsukibot + '@' + keys.dbAddress + ':5432/tsukibot';
-const dbPool = new pg.Pool({ connectionString: conString, max: 10, idleTimeoutMillis: 30000 });
+const dbPool = new pg.Pool({
+  user: process.env.TSUKIBOT_DB_USER || keys.dbUser || 'bigboi', password: keys.tsukibot, host: keys.dbAddress,
+  database: devMode ? 'tsukibot_dev' : 'tsukibot', port: 5432,
+  max: 10, idleTimeoutMillis: 30000, connectionTimeoutMillis: 5000, statement_timeout: 20000
+});
 dbPool.on('error', (err) => {
   // Idle clients can be dropped by the server or network; the pool replaces them automatically.
   console.log(pc.red('Postgres pool error: ' + pc.cyan(err.message)));
@@ -4938,7 +4943,32 @@ const client = new Client({ intents: [GatewayIntentBits.Guilds], shards: 'auto' 
 const clientShardHelper = new ShardClientUtil(client);
 
 // Wait for the client to be ready, then load up.
-client.on('clientReady', () => {
+async function prepareStorage() {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      if (process.env.TSUKIBOT_SKIP_DDL !== 'true') {
+        await dbPool.query('CREATE SCHEMA IF NOT EXISTS tsukibot');
+        await dbPool.query('CREATE TABLE IF NOT EXISTS tsukibot.profiles (coins char(1000), id char(45) UNIQUE)');
+        await ensureAlertsTable();
+        await ensureHoldingsTable();
+        await ensureSchedulesTable();
+        await telemetry.ensureTelemetryTable();
+        await telemetryReports.ensureFeatureSnapshotsTable();
+        await dbPool.query(fs.readFileSync(path.join(__dirname,'src','schema.sql'),'utf8'));
+      }
+      await dbPool.query('SELECT 1 FROM tsukibot.deliveries LIMIT 1');
+      await personal.importTags(dbPool,tagsJSON.tags);
+      dbReady = true;
+      return;
+    } catch (err) {
+      console.error('Storage initialization failed', err.code || err.name);
+      if (attempt < 3) await sleep(1000 * 2 ** attempt);
+    }
+  }
+  setTimeout(prepareStorage,60000).unref();
+}
+
+client.once('clientReady', async () => {
 
   if (keys.dbl == 'yes') {
     // Create Top.gg posting process using the bot client
@@ -4966,28 +4996,34 @@ client.on('clientReady', () => {
     console.log(pc.red(`Startup task ${name} failed: ` + pc.cyan(err && err.message ? err.message : err)));
   };
 
-  updateExchangeRates().catch(logStartupFailure('updateExchangeRates'));
-  updateCmcKey();
-  getCMCData().catch(logStartupFailure('getCMCData'));
-  ensureAlertsTable().catch(logStartupFailure('ensureAlertsTable'));
-  ensureHoldingsTable().catch(logStartupFailure('ensureHoldingsTable'));
-  ensureSchedulesTable().catch(logStartupFailure('ensureSchedulesTable'));
-  telemetry.ensureTelemetryTable().catch(logStartupFailure('ensureTelemetryTable'));
-
-  // Daily snapshots of what users have set up (alerts, portfolios, schedules, watchlists), which is
-  // what gives /usage features a trend. One is taken now so a fresh install has a first point, then
-  // one a day just after midnight. Restarts add extra rows; the readers keep the latest per day.
-  telemetryReports.ensureFeatureSnapshotsTable()
-    .then(() => telemetryReports.recordFeatureSnapshot())
-    .catch(logStartupFailure('feature snapshot'));
-  schedule.scheduleJob('5 0 * * *', () => {
-    telemetryReports.recordFeatureSnapshot().catch(err => {
-      console.log(pc.red('Feature snapshot failed: ' + pc.cyan(err && err.message ? err.message : err)));
-    });
-  });
-
-  // Resolve who owns the application so /usage has an admin list even when keys.api defines none.
-  // Team-owned apps report a team instead of a user, so every team member is accepted.
+  if (!devMode) {
+    updateExchangeRates().catch(logStartupFailure('updateExchangeRates'));
+    updateCmcKey();
+    getCMCData().catch(logStartupFailure('getCMCData'));
+  }
+  cacheUpdateRunning = true;
+  void prepareStorage().then(async () => {
+    if (dbReady && !devMode) await telemetryReports.recordFeatureSnapshot().catch(logStartupFailure('feature snapshot'));
+    setInterval(async () => {
+      if (!dbReady) return;
+      try { await dbPool.query('SELECT 1'); }
+      catch {
+        dbReady = false;
+        await prepareStorage();
+      }
+    },30000).unref();
+  }).catch(logStartupFailure('feature snapshot'));
+  if (!devMode) {
+    schedule.scheduleJob('5 0 * * *',async () => {
+      if (!dbReady) return;
+      await telemetryReports.recordFeatureSnapshot();
+      const days = Number(keys.usage?.retentionDays);
+      if (Number.isInteger(days) && days > 0) await telemetryReports.pruneOlderThan(days);
+      await dbPool.query("DELETE FROM tsukibot.ai_usage WHERE created_at < NOW()-INTERVAL '2 days'");
+      await dbPool.query("DELETE FROM tsukibot.deliveries WHERE state='sent' AND delivered_at < NOW()-INTERVAL '30 days'");
+    }).on('error',logStartupFailure('daily maintenance'));
+  }
+  // For a team-owned app only the team owner is automatically a data admin.
   client.application.fetch()
     .then(app => {
       const owners = new Set();
@@ -5066,6 +5102,16 @@ client.on('clientReady', () => {
 
   // Staggered: getCGData already hits /coins/list, and firing both at once against the keyless
   // per-IP budget is a reliable way to start life rate limited.
+  if (devMode) {
+    if (process.env.TSUKIBOT_DEV_JOBS === 'true') {
+      schedule.scheduleJob('* * * * *', async () => {
+        if (!dbReady || !client.isReady()) return;
+        await checkPriceAlerts().catch(logStartupFailure('test alerts'));
+        await runDueScheduledPosts().catch(logStartupFailure('test posts'));
+      });
+    }
+    return;
+  }
   setTimeout(() => {
     updateCoins().catch(logStartupFailure('updateCoins'));
   }, 60000).unref();
@@ -7908,7 +7954,7 @@ process.on('unhandledRejection', err => {
     return; // without this we asked the process to exit and then carried on logging as if it were survivable
   }
   console.error(pc.redBright('----------------------------------UNHANDLED REJECTION DETECTED----------------------------------'));
-  console.error(err);
+  console.error(err?.code || err?.name || 'Unknown error');
   console.error(pc.redBright('------------------------------------------------------------------------------------------------'));
 });
 
@@ -7948,9 +7994,7 @@ const READY_TIMEOUT_MS = 120000;
 let isReady = false;
 let readyWatchdog = null;
 
-// login() resolving only means the handshake got far enough to accept the token. The gateway can
-// still fail to finish becoming ready, which is its own silent-failure mode, so it gets its own
-// deadline. Armed only after login succeeds, otherwise the retry budget below would outlive it.
+// Cover stalled gateway logins as well as a missing ready event.
 function armReadyWatchdog() {
   if (isReady || readyWatchdog) return;
   readyWatchdog = setTimeout(() => {
@@ -7992,13 +8036,16 @@ async function loginWithRetry(token) {
   const attempts = LOGIN_BACKOFF_MS.length + 1;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
+      armReadyWatchdog();
       await client.login(token);
       if (attempt > 1) console.log(pc.green('Discord login succeeded on attempt ' + attempt + '.'));
       armReadyWatchdog();
       return;
     }
     catch (err) {
-      console.error(pc.redBright('Discord login attempt ' + attempt + '/' + attempts + ' failed: ' + ((err && err.message) || err)));
+      clearTimeout(readyWatchdog);
+      readyWatchdog = null;
+      console.error('Discord login failed', attempt, err.code || err.name);
       if (isUnrecoverableLoginError(err)) {
         console.error(pc.redBright('That is a credential or intents problem, which retrying will not fix. Exiting.'));
         process.exit(1);
