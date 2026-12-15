@@ -1,4 +1,7 @@
-Create a file named keys.api in the common folder. Put the following structure in that file:
+Create common/keys.api, or set TSUKIBOT_KEYS_FILE to another JSON path.
+Only the selected Discord token, database host and password are required.
+Set dbUser or TSUKIBOT_DB_USER to the database login. The Compose setup
+selects tsuki_runtime automatically. Keep secrets outside version control.
 
 
 {
@@ -50,7 +53,7 @@ REQUIRED to start at all:
 
 The bot checks these three on startup and exits with a clear message naming any that
 are missing, rather than failing later inside a command. If you start with -d (dev
-mode) you also need "devToken".
+mode) supply "devToken" in place of "token".
 
 
 For reference, here's what a few of the others actually are:
@@ -107,16 +110,10 @@ BOT ADMINS (optional)
 
   "botAdmins": ["123456789012345678", "234567890123456789"]
 
-Who may run /usage, the usage telemetry reports. These reports span every server
-the bot is in and name individual users, so they are owner-only by default.
-
-You do not need to set this. On startup the bot asks Discord who owns the
-application and grants access to that account (or to every member of the team,
-for a team-owned app). This list is only for granting access to someone who is
-not an owner.
-
-Note that this is an array of user ID strings, unlike every other entry in this
-file. Turn on Developer Mode in Discord to copy a user ID.
+The application owner or team owner gets full access. botAdmins may run
+aggregate /usage reports. Add "dataAdmins": ["123456789012345678"] only
+for people authorized to read individual activity, sign in to the dashboard,
+export data and prune events. Use Discord user IDs as strings.
 
 
 OWNER GUILD (required for /usage)
@@ -202,22 +199,12 @@ Monday digest to the application owner without any configuration.
 "recipients"   -> Discord user ids that receive the weekly digest and watchdog
                   DMs. When empty they go to the application owner(s) resolved
                   at startup. An array of id strings, like botAdmins.
-"dashboard"    -> the browser dashboard. /usage dashboard prints a sign-in link
-                  (a random token, valid tokenTtlHours, set as an HttpOnly
-                  cookie). It listens on loopback, so open it on the machine the
-                  bot runs on or through an SSH tunnel (ssh -L 8090:127.0.0.1:8090
-                  host). "publicUrl" is only what the link says, for when a
-                  tunnel or reverse proxy changes the address.
-                  To reach it from other devices on your network set
-                  "host": "0.0.0.0"; the sign-in link then carries the
-                  machine's LAN address automatically (virtual adapters such
-                  as WSL, Hyper-V and VPN overlays are skipped). Windows will
-                  ask once to allow node.exe through the firewall on private
-                  networks. It is plain HTTP behind a random sign-in token,
-                  so keep it to networks you trust. Environment:
-                  TSUKIBOT_DASHBOARD_ENABLED / _HOST / _PORT / _URL.
-                  In Docker set host to 0.0.0.0 and publish "127.0.0.1:8090:8090";
-                  see docker-compose.yml.
+"dashboard"    -> loopback by default. Sign in locally or through an SSH
+                  tunnel with a single-use code valid up to five minutes.
+                  tokenTtlHours controls session life. Use /usage revoke
+                  to end sessions. For a trusted TLS proxy see docs/testing.md.
+"retentionDays" -> optional positive integer. Daily usage event pruning is
+                   disabled when omitted. Review old logs and exports separately.
 "digest"       -> the weekly DM. dayOfWeek 0 = Sunday .. 6 = Saturday, hour 0-23,
                   fired in "timezone" (not the server's). TSUKIBOT_DIGEST_ENABLED.
 "watchdog"     -> the periodic checks (error-rate spike, latency regression,
@@ -238,7 +225,7 @@ section. The digest shows AI spend per feature and coin lookups that found nothi
 whether or not AI is configured.
 
 None of the digest, the watchdog or the error summary runs in dev mode (-d), so a
-development instance never DMs anyone.
+development instance only sends requested test DMs or explicitly enabled test jobs.
 
 
 AI OPTIONS (optional)
@@ -246,21 +233,15 @@ AI OPTIONS (optional)
 The AI features (/brief, /why, /ask, /translate, and the Explain button under charts)
 use Claude through the "anthropic" key. Two limits keep the spend predictable:
 
-  "ai": { "perUserDaily": 15, "dailyBudgetUsd": 10 }
+  "ai": { "perUserDaily": 15, "dailyBudgetUsd": 10, "reserveUsd": 0.5,
+          "alertContext": false, "coinSuggestions": false }
 
-"perUserDaily"   -> how many AI answers one person can generate per UTC day.
-                    Bot admins (the application owner and "botAdmins") are exempt.
-"dailyBudgetUsd" -> once the estimated spend for the UTC day reaches this, every AI
-                    feature says it has hit today's limit until midnight UTC.
-                    Scheduled AI briefs stop too.
+Uncached AI work reserves an estimated cost in PostgreSQL before the request.
+Reported usage replaces the reservation. Missing usage can leave it outstanding
+through midnight UTC. Concurrent requests share this estimate across restarts.
+It can differ from billed costs. Set provider spending controls separately.
+Admins are exempt from the personal allowance. Shared background work counts
+against the global budget. AI commands send their inputs to Anthropic.
 
-Both are optional; the values above are the defaults. Answers served from cache (a
-brief under 20 minutes old, a /why for the same coin within 30 minutes, a chart that
-was already explained) are free and count against neither. The counts live in
-memory, so a restart resets them.
-
-Rough cost per answer at Claude Opus 5.5 prices: /translate well under a cent, chart
-explanations about 2 cents, /ask about 4 cents (around 12 when it searches the news),
-a brief 1 cent on a quiet day and about 10 cents when it searches the news, and /why
-10 to 20 cents because it always searches. Every AI call is logged to the console and recorded in the usage telemetry
-as an "ai-call" system event with its token counts and estimated cost.
+Optional top-level fields include brand, repository, support and donations.
+See docs/testing.md for runtime roles, environment settings and migrations.

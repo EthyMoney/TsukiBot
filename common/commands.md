@@ -7,7 +7,9 @@ TsukiBot uses Discord **slash commands**. To run any command, type `/` in a chan
 
 Most coin inputs **autocomplete** as you type: start typing a ticker or name and the bot suggests matching coins ranked by market cap, which saves guessing at which of several coins sharing a symbol you meant.
 
-To resolve permissions issues, kick the bot and add it back using [THIS INVITE LINK](https://discordapp.com/oauth2/authorize?client_id=506918730790600704&scope=bot&permissions=268823664) and keep the requested permissions checked. These permissions are **REQUIRED** for the bot to work correctly. If you need help, join the support server using the link at the bottom of this page.
+Use `/invite` to generate a link for the running bot. Allow View Channel, Send Messages, Embed Links and Attach Files where needed.
+
+`/help topic:alert` shows current command options. `/watchlist` displays saved coins. Keep using `/tbpa-add` and `/tbpa-remove` to edit them. `/privacy erase:true` starts a confirmation for deletion of your personal lists, alert history, holdings and stored usage events. Server content and external logs are excluded.
 
 <br>
 
@@ -17,7 +19,7 @@ To resolve permissions issues, kick the bot and add it back using [THIS INVITE L
 Get CoinGecko prices for one or more coins. This is the fastest and most commonly used price command, and it supports thousands of coins listed on CoinGecko plus tokens tracked by CoinGecko Onchain. Provide tickers, full names, or one token contract address.
 + `coins` *(required)* — space-separated tickers or names, e.g. `btc eth glm` or `bitcoin`, or one contract address, e.g. `0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2`
 
-If a coin can't be found, here or in any other command that takes a coin, the bot suggests what you probably meant, e.g. `etherium` → **Ethereum (ETH)**. Typos are matched instantly; a description like "the dog coin with a hat" is worked out by AI.
+Choose an autocomplete result or use `id:bitcoin` to disambiguate. For contracts choose `network:base` or another network ID. Without one, the bot uses the most liquid matching pool. Typo suggestions use a local list. Some hosts opt into Anthropic suggestions on public coin searches.
 
 ### `/price <exchange> <coin> [vs]`
 Get a real-time price for a coin directly from a specific exchange.
@@ -41,7 +43,7 @@ Get the current market price for a stock ticker (NASDAQ/NYSE).
 Show prices of the top 10 coins by market cap.
 
 ### `/convert <amount> <from> <to>`
-Convert an amount of one coin/currency into another at CoinGecko rates. Use tickers, not full names.
+Convert an amount of one coin or currency into another. Use `id:bitcoin` for an exact asset or `fiat:eur` for a fiat currency.
 + `amount` *(required)* — amount to convert
 + `from` *(required)* — coin/currency to convert from
 + `to` *(required)* — coin/currency to convert to
@@ -65,7 +67,7 @@ Supported options inside the query:
 + **Exchanges:** binance, bitstamp, bitbay, bitfinex, bittrex, bybit, coinbase, gemini, hitbtc, kraken, kucoin, okcoin, okex, poloniex
 + **Other options:** `wide` (widens the image to show more history), plus a couple of fun easter eggs — try `bera`, `blul`, or `crab`.
 
-Under each chart are buttons to switch timeframe, and an **Explain this chart** button. It posts a plain-language reading of the chart below it: the trend, levels where price has bounced or stalled, and what any indicators on it are saying. Exact figures come from the same pair's candles on Binance when it trades there. Written by AI; it describes what happened and never predicts or gives advice.
+Use `private:true` to keep the chart and controls private. Public charts share a timeframe across viewers. When configured, **Explain this chart** sends the image to Anthropic. Supplemental candles require a matching Binance spot chart.
 
 <br>
 
@@ -151,9 +153,10 @@ Remove one or more coins from your personal price array.
 <br>
 
 ## Price Alerts
-Get a direct message when a coin reaches a price you pick. Alerts fire once and are then removed. Everything here is private to you.
+Alerts use sampled prices, typically every 30 minutes. A move between samples can be missed. Stale quotes pause evaluation. One-time alerts move into private delivery history when triggered.
 
-### `/alert add <coin> <price>`
+### `/alert add <coin> <price> [repeat] [fast]`
+When enabled by the operator, `fast:true` requests one-minute checks until the shared daily limit is reached. Regular checks continue after that.
 Set an alert. Whether it waits for the price to rise or fall is worked out automatically from where the price is now.
 + `coin` *(required)* — coin ticker or name.
 + `price` *(required)* — target price in USD.
@@ -165,7 +168,7 @@ Show your active alerts, each with its current price and ID.
 Remove one of your alerts.
 + `id` *(required)* — the alert ID from `/alert list`.
 
-> Keep your DMs open for this server, otherwise the bot falls back to pinging you in the channel where you created the alert.
+> Use `/alert test` to check your DMs. Closed DMs leave a private entry in `/alert history`. After reopening DMs use `/alert retry` with its delivery ID. `/alert snooze` takes an active alert ID and a duration in minutes. Set `repeat:true` to re-arm after a sample crosses back. When enabled, AI commentary uses public market data.
 
 <br>
 
@@ -173,15 +176,15 @@ Remove one of your alerts.
 Track how much of each coin you hold and what it is worth. Only you can see these replies.
 
 ### `/portfolio show`
-Show your holdings, each one's share of the book, and your total value with its 24h change.
+See how many holdings have recent prices. Missing prices are excluded from the priced subtotal. Changes reflect today's quantities at earlier prices.
 
-### `/portfolio set <coin> <amount>`
-Set how much of a coin you hold. Setting the amount to `0` removes it.
+### `/portfolio set <coin> <amount> [cost]`
+Set the amount and optional average purchase cost in USD per unit. Leaving cost blank preserves it. Use `/portfolio remove` even for a delisted coin, or set amount to zero. Download your prices, coverage and unrealized gains with `/portfolio export`.
 + `coin` *(required)* — coin ticker or name.
 + `amount` *(required)* — how much you hold, e.g. `2.5`.
 
 ### `/portfolio clear`
-Remove every holding.
+Confirm within one minute. If your holdings change, review them again.
 
 <br>
 
@@ -196,7 +199,9 @@ Schedule a recurring post.
 + `coins` *(optional)* — only for "prices for specific coins", e.g. `btc eth sol`.
 
 ### `/schedule list`
-Show this server's scheduled posts and when each last ran.
+Shows each job's ID, last successful delivery, next run and pause status. Use `/schedule preview`, `/schedule pause` or `/schedule resume` with that ID. After a permission failure, restore permissions and resume the job.
+
+For daily posts you can set `at:09:00 timezone:America/Chicago`. The default time zone is UTC.
 
 ### `/schedule delete <id>`
 Remove a scheduled post.
@@ -207,7 +212,7 @@ Remove a scheduled post.
 ## Server Tags
 Server tags let you store links and images under a name you choose, so you can pull them back up later. Works for direct links to pictures, videos, and webpages.
 
-#### Note: tag names must not contain spaces.
+Use up to 48 letters, numbers, underscores or hyphens. Tags are server-only. Links must be HTTP or HTTPS, up to 1,000 characters.
 
 ### `/tag create <name> <link>`
 Create a new tag.
@@ -247,7 +252,7 @@ the lifetime command count. The throughput figures come from the usage telemetry
 they persist across restarts rather than resetting on every deploy.
 
 ### `/help`
-Get a link to this full commands guide.
+Browse available commands or enter a command name with `topic`.
 
 ### `/avatar [user]`
 Show a user's avatar.
@@ -260,7 +265,7 @@ because these reports name individual users and the servers they use the bot in.
 This command is **not registered globally**. It is deployed only to the server named by
 `ownerGuild` in `common/keys.api` (or `OWNER_GUILD_ID` in the environment), so it does not appear
 in any other server or in DMs. Inside that server it is further restricted, and the handler still
-checks that the caller is the application owner (or is listed in `botAdmins`).
+checks the application owner, team owner and configured admins. Only owners and `dataAdmins` can use the dashboard, export events or prune them.
 
 Note that `default_member_permissions` alone would not be enough: Discord treats it as a default
 that any server admin can override, and it does not apply in DMs at all.
@@ -286,7 +291,9 @@ that any server admin can override, and it does not apply in DMs at all.
 | `/usage digest` | Build the weekly digest now instead of waiting for Monday. With AI configured it opens with a short "What changed" summary, and it shows AI spend and coin lookups that found nothing. |
 | `/usage watchdog` | Run the watchdog checks now and show what would alert. |
 | `/usage error-summary` | Build the daily error summary now: failed commands, the bot's own error log collapsed, and with AI configured, what each failure is and what to fix first. Sent by DM each morning when anything failed. |
-| `/usage prune` | Permanently delete events older than a cutoff. Shows the row count and a red confirm button; `confirm: True` skips the button. |
+| `/usage health` | Show readiness, queue size and recent successful operations. |
+| `/usage revoke` | End dashboard sessions and invalidate pending login links. |
+| `/usage prune` | Preview a fixed cutoff and count, then confirm within a minute. |
 
 Most subcommands take a `days` window (default 30) and a `limit`. The time-based ones take an IANA
 `timezone` such as `America/Chicago`, since UTC hours do not answer "when are my users awake". The
@@ -304,9 +311,7 @@ deep dive on a listed command. `overview`, `commands`, `coins`, `errors` and `cr
 on `127.0.0.1:8090` (configurable under `usage.dashboard` in `keys.api`): an overview with KPI
 tiles and period comparison, full sortable leaderboards with click-through drill-downs, coin
 momentum, the activity heatmap, errors with full fault strings, growth, a credits burn-down with a
-projection band, the search funnel, and a filterable raw event view. The link works from the
-machine the bot runs on (or through an SSH tunnel); in Docker, see the notes in
-`docker-compose.yml`.
+projection band, the search funnel and a filterable event view. A link works once for up to five minutes. Open it locally or through an SSH tunnel. Remote access requires a trusted HTTPS proxy.
 
 **The bot reports to you.** Every Monday at 09:00 (configurable) the application owner gets a DM
 with the weekly digest: week-over-week deltas, top commands with rank movement, coin movers, credit
@@ -316,10 +321,7 @@ regression, CoinGecko rate limiting, a credit projection over the quota, or tele
 being dropped. Each condition fires at most once a day. Both are configured under `usage.digest`
 and `usage.watchdog` in `keys.api`, and neither runs in dev mode.
 
-**What gets recorded:** every slash command (with its options), every button press, every
-autocomplete search, and the bot's own automated actions such as a fired price alert or a scheduled
-post. Autocomplete fires once per keystroke, so the keystrokes of one search are collapsed into a
-single row holding the finished query.
+**Privacy and usage records**. The bot records IDs, timing, outcomes, selected market tickers and operational counts. It omits raw AI text, alert targets, wallet queries, private holdings, tag links and autocomplete text from new usage events. Owners can configure retention. Historical logs and exports may still contain older data.
 
 ### `/id`
 Get your Discord user ID.
