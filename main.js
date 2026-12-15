@@ -372,6 +372,8 @@ let cgTrendingCache = { at: 0, data: null };
 // spending credits for no gain.
 const ALERT_UNCACHED_INTERVAL_MS = Math.max(60000, parseInt(process.env.ALERT_UNCACHED_INTERVAL_MS, 10) || 30 * 60 * 1000);
 let lastAlertLiveFetch = 0;
+const fastAlertLimit = devMode ? 0 : Number(process.env.TSUKIBOT_FAST_ALERT_REQUESTS || 0);
+const fastAlertsEnabled = Number.isSafeInteger(fastAlertLimit) && fastAlertLimit > 0 && fastAlertLimit <= 2147483647;
 let cgUpdateInProgress = false;   // in-flight guard, separate from the cacheUpdateRunning startup gate
 let cgRetryScheduled = false;
 
@@ -1169,6 +1171,10 @@ async function ensureAlertsTable() {
 }
 
 async function addPriceAlert(interaction, coinInput, targetPrice) {
+  const fast = Boolean(interaction.options.getBoolean('fast'));
+  if (fast && !fastAlertsEnabled) return interaction.editReply('Faster checks are disabled here. Leave fast off for regular sampling.');
+  const matches = assets().matches(coinInput);
+  if (matches.length > 1) return interaction.editReply(ambiguity(matches));
   const coin = await resolveCoin(coinInput);
   if (!coin) {
     await interaction.editReply(await coinNotFoundMessage(coinInput, { interaction, command: 'alert' }));
@@ -1178,43 +1184,41 @@ async function addPriceAlert(interaction, coinInput, targetPrice) {
     await interaction.editReply('Please provide a target price greater than zero.');
     return;
   }
-  if (coin.current_price == null) {
-    await interaction.editReply(`No current price is available for **${coin.symbol.toUpperCase()}**, so an alert can't be set on it.`);
+  if (!market.fresh(coin, cacheUpdatedAt, maxQuoteAge) || targetPrice === coin.current_price) {
+    await interaction.editReply('A fresh price and a target different from the current price are required.');
     return;
   }
 
-  const countResult = await dbPool.query('SELECT COUNT(*) FROM tsukibot.pricealerts WHERE user_id = $1;', [interaction.user.id]);
-  if (Number(countResult.rows[0].count) >= MAX_ALERTS_PER_USER) {
-    await interaction.editReply(`You already have ${MAX_ALERTS_PER_USER} alerts, which is the maximum. Remove one with \`/alert remove\` first.`);
-    return;
-  }
-
-  // Direction is inferred from where the price sits now, which is what people mean in practice:
-  // a target above the current price is a "rises to" alert, below it is a "falls to" alert.
   const direction = targetPrice > coin.current_price ? 'above' : 'below';
-
-  const inserted = await dbPool.query(
-    `INSERT INTO tsukibot.pricealerts (user_id, coin_id, symbol, coin_name, target_price, direction, channel_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING alert_id;`,
-    [interaction.user.id, coin.id, coin.symbol.toUpperCase(), coin.name, targetPrice, direction, interaction.channelId]
-  );
+  const inserted = await jobs.transaction(dbPool, 'alerts:' + interaction.user.id, async db => {
+    const count = await db.query('SELECT COUNT(*) FROM tsukibot.pricealerts WHERE user_id=$1', [interaction.user.id]);
+    if (Number(count.rows[0].count) >= MAX_ALERTS_PER_USER) return null;
+    return db.query(`INSERT INTO tsukibot.pricealerts
+      (user_id,coin_id,symbol,coin_name,target_price,direction,recurring,fast)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING alert_id`,
+    [interaction.user.id, coin.id, coin.symbol.toUpperCase(), coin.name, targetPrice, direction,
+      Boolean(interaction.options.getBoolean('repeat')), fast]);
+  });
+  if (!inserted) return interaction.editReply('Alert limit reached. Remove an alert first.');
 
   const movePercent = ((targetPrice - coin.current_price) / coin.current_price) * 100;
   const embed = new EmbedBuilder()
-    .setAuthor({ name: `Alert set for ${coin.name} (${coin.symbol.toUpperCase()})`, iconURL: coin.image || null })
+    .setAuthor({ name: `Alert set for ${coin.name} (${coin.symbol.toUpperCase()})`, ...(coin.image ? { iconURL: coin.image } : {}) })
     .setDescription(
-      `I'll DM you when **${coin.symbol.toUpperCase()}** goes **${direction}** ${formatUsd(targetPrice)}.\n\n` +
+      `I'll DM you when **${coin.symbol.toUpperCase()}** goes **${direction}** ${market.money(targetPrice)}.\n\n` +
       `Currently ${formatUsd(coin.current_price)} — that's a **${movePercent >= 0 ? '+' : ''}${movePercent.toFixed(2)}%** move away.`
     )
     .setColor(direction === 'above' ? '#2ee08a' : '#ff5a76')
-    .setFooter({ text: `Alert #${inserted.rows[0].alert_id} · make sure your DMs are open` });
+    .setFooter({ text: `Alert #${inserted.rows[0].alert_id} · id:${coin.id} · DM only · /alert history`
+      + (fast ? ' · one-minute checks while budget lasts' : ' · sampled about every 30 min')
+      + (aiSettings.alertContext ? ' · AI market commentary enabled' : '') });
 
   await interaction.editReply({ embeds: [embed] });
 }
 
 async function listPriceAlerts(interaction) {
   const result = await dbPool.query(
-    'SELECT alert_id, coin_id, symbol, coin_name, target_price, direction FROM tsukibot.pricealerts WHERE user_id = $1 ORDER BY alert_id;',
+    'SELECT * FROM tsukibot.pricealerts WHERE user_id = $1 ORDER BY alert_id;',
     [interaction.user.id]
   );
 
@@ -1231,13 +1235,17 @@ async function listPriceAlerts(interaction) {
   for (const row of result.rows) {
     // Priced by coin_id, not symbol: duplicate tickers would otherwise show the wrong coin's price.
     const cached = pricedById.get(row.coin_id);
-    const current = cached && cached.current_price != null ? formatUsd(cached.current_price) : 'n/a';
-    lines.push(`\`#${row.alert_id}\` **${row.symbol}** ${row.direction} ${formatUsd(Number(row.target_price))} — now ${current}\n`);
+    const current = market.fresh(cached,cacheUpdatedAt,maxQuoteAge) ? market.money(cached.current_price) + ' · ' + quoteAge(cached) : 'pricing paused until fresh quotes arrive';
+    const status = (row.snooze_until > new Date() ? ' · snoozed until ' + relativeTime(+row.snooze_until) : '')
+      + (row.fast && fastAlertsEnabled ? ' · faster checks when available' : '');
+    lines.push(`#${row.alert_id} **${row.coin_name}** ${row.direction} ${market.money(Number(row.target_price))} — ${current}${status}${row.recurring ? ' · recurring' : ''}\n`);
   }
   const description = fitEmbedDescription(lines, '\n*…and {n} more alerts. Remove some with /alert remove.*');
 
   const embed = new EmbedBuilder()
     .setTitle('Your price alerts')
+    .addFields({ name: 'Sampling', value: devMode ? 'Development prices are simulated.' :
+      'Main price refresh expected ' + relativeTime((Math.floor(Date.now() / 1800000) + 1) * 1800000) + '. Smaller assets use a separate interval.' })
     .setDescription(description)
     .setColor('#9d8dff')
     .setFooter({ text: 'Remove one with /alert remove id:<number>' });
@@ -1258,7 +1266,7 @@ async function removePriceAlert(interaction, alertId) {
   }
 
   const removed = result.rows[0];
-  await interaction.editReply(`Removed alert \`#${alertId}\`: **${removed.symbol}** ${removed.direction} ${formatUsd(Number(removed.target_price))}.`);
+  await interaction.editReply(`Removed alert \`#${alertId}\`: **${removed.symbol}** ${removed.direction} ${market.money(Number(removed.target_price))}.`);
 }
 
 // Runs on a timer. One batched price call covers every coin anyone is watching.
@@ -1272,7 +1280,8 @@ async function checkPriceAlerts() {
   if (alertScanRunning) return;
   alertScanRunning = true;
   try {
-    await runPriceAlertScan();
+    try { if (!cacheUpdateRunning) await runPriceAlertScan(); }
+    finally { await jobs.deliver(dbPool, 'alert', deliverAlert, telemetry.recordSystemEvent); }
   }
   finally {
     alertScanRunning = false;
@@ -1282,133 +1291,91 @@ async function checkPriceAlerts() {
 async function runPriceAlertScan() {
   await dbPool.query('DELETE FROM tsukibot.pricealerts WHERE expires_at IS NOT NULL AND expires_at < NOW();');
 
-  const alerts = await dbPool.query('SELECT * FROM tsukibot.pricealerts;');
+  const alerts = await dbPool.query('SELECT * FROM tsukibot.pricealerts WHERE snooze_until IS NULL OR snooze_until <= NOW()');
   if (alerts.rows.length === 0) return;
 
   const coinIds = [...new Set(alerts.rows.map(row => row.coin_id))];
-
-  /* This scan runs every minute. It used to spend a CoinGecko credit on every one of those runs
-     whenever any alert existed: 1,440 a day, which on a demo key is more than four times the
-     entire daily budget on its own.
-
-     Now it reads the market cache first, which is free, and pays for a live quote only every
-     ALERT_LIVE_INTERVAL_MS. That call covers every watched coin at once, so the cost is fixed no
-     matter how many alerts exist. The interval is therefore the worst-case alert latency, and the
-     trade it buys is roughly 96 credits a day instead of 1,440. */
-  const prices = {};
+  const prices = Object.create(null);
   for (const coinId of coinIds) {
     const cached = findCachedCoinById(coinId);
-    if (cached && cached.current_price != null) prices[coinId] = { usd: cached.current_price };
+    if (cached) prices[coinId] = market.fresh(cached, cacheUpdatedAt, maxQuoteAge)
+      ? { usd: cached.current_price, observed: market.observed(cached, cacheUpdatedAt) } : null;
   }
-
-  /* Only coins the market cache does not carry cost anything.
-
-     Alerts deliberately ride the cache refresh rather than fetching their own quotes. An earlier
-     version fetched fresh quotes on a timer, which sounds prudent but bought almost nothing: the
-     cache refreshes every 30 minutes, so paying every 20 improved worst-case alert latency from
-     30 minutes to 20 while consuming about a fifth of the entire monthly quota. Following the
-     cache costs nothing and gives up ten minutes.
-
-     What the cache genuinely cannot answer is a coin outside the pre-cached pages, which has no
-     price at all. Those are fetched here, still gated on an interval: without the gate a single
-     alert on an obscure coin would fetch every minute, which is how this cost 1,440 a day
-     originally. In the normal case, where every watched coin is in the cache, this block never
-     runs and alerts are free. */
   const uncached = coinIds.filter(id => prices[id] === undefined);
 
+  const batches = [];
   if (uncached.length > 0 && Date.now() - lastAlertLiveFetch >= ALERT_UNCACHED_INTERVAL_MS) {
     lastAlertLiveFetch = Date.now();
-
-    // CoinGecko accepts a comma-separated id list, so all of them cost one request. Chunked to
-    // keep the URL a sane length if the bot ever ends up watching hundreds of coins.
-    const CHUNK_SIZE = 100;
-    for (let i = 0; i < uncached.length; i += CHUNK_SIZE) {
-      const chunk = uncached.slice(i, i + CHUNK_SIZE);
-      const res = await cgFetch(`/simple/price?ids=${encodeURIComponent(chunk.join(','))}&vs_currencies=usd`);
-      if (!res.ok) {
-        console.log(pc.yellow(`Price alert check skipped a chunk (status ${res.status}).`));
-        continue;
-      }
-      Object.assign(prices, await res.json());
+    batches.push({ ids: uncached });
+  }
+  if (fastAlertsEnabled) {
+    const normal = new Set(batches[0]?.ids);
+    const ids = [...new Set(alerts.rows.filter(a => a.fast && !normal.has(a.coin_id)).map(a => a.coin_id))];
+    batches.push({ ids, fast: true });
+  }
+  for (const { ids, fast } of batches) {
+    for (let i = 0; i < ids.length; i += 100) {
+      if (fast && !await jobs.reserveAlertRequest(dbPool,fastAlertLimit)) break;
+      const chunk = ids.slice(i, i + 100);
+      try {
+        const res = await cgFetch(`/simple/price?ids=${encodeURIComponent(chunk.join(','))}&vs_currencies=usd&include_last_updated_at=true`);
+        if (!res.ok) continue;
+        const data = await res.json();
+        for (const id of chunk) {
+          const quote = data[id];
+          const observed = quote?.last_updated_at * 1000;
+          if (market.fresh({ current_price: quote?.usd }, observed, maxQuoteAge)
+              && observed > (prices[id]?.observed || 0)) prices[id] = { usd: quote.usd, observed };
+        }
+      } catch { console.warn('Uncached alert prices temporarily unavailable.'); }
     }
   }
 
-  const triggered = [];
   for (const alert of alerts.rows) {
     const price = prices[alert.coin_id]?.usd;
     if (price == null) continue;
-    const target = Number(alert.target_price);
-    if ((alert.direction === 'above' && price >= target) || (alert.direction === 'below' && price <= target)) {
-      triggered.push({ alert, price });
-    }
+    const hit = alert.direction === 'above' ? price >= Number(alert.target_price) : price <= Number(alert.target_price);
+    const observed = prices[alert.coin_id].observed;
+    if (hit && alert.armed) await jobs.trigger(dbPool, alert, price, observed);
+    if (!hit && !alert.armed) await jobs.rearm(dbPool, alert, observed);
   }
+}
 
-  if (triggered.length === 0) return;
-
-  // Claim the rows by deleting them, and act only on what this process actually removed.
-  // DELETE ... RETURNING is atomic, so if a second instance of the bot is running, exactly one
-  // of them delivers each alert rather than both DMing the user. Deleting before notifying also
-  // means a failed DM cannot leave an alert to re-fire every minute.
-  const claimed = await dbPool.query(
-    'DELETE FROM tsukibot.pricealerts WHERE alert_id = ANY($1::bigint[]) RETURNING alert_id;',
-    [triggered.map(t => t.alert.alert_id)]);
-  const claimedIds = new Set(claimed.rows.map(row => String(row.alert_id)));
-  const toDeliver = triggered.filter(t => claimedIds.has(String(t.alert.alert_id)));
-  if (toDeliver.length === 0) return;
-
-  // One context line per coin, started for all of them at once and shared by every alert on it.
-  const contexts = new Map();
-  for (const { alert, price } of toDeliver) {
-    if (!contexts.has(alert.coin_id)) contexts.set(alert.coin_id, alertContextFor(alert, price));
+async function deliverAlert(task) {
+  const data = task.payload;
+  const user = await client.users.fetch(task.user_id);
+  const embed = new EmbedBuilder().setTitle(`${data.name} · ${data.direction} ${market.money(data.target)}`)
+    .setDescription('Observed ' + market.money(data.price) + ' · id:' + data.coin)
+    .setTimestamp(new Date(task.due)).setFooter({ text: 'Private alert · delivery #' + task.delivery_id }).setColor('#9d8dff');
+  const message = await user.send({ embeds: [embed], nonce: String(task.delivery_id), enforceNonce: true });
+  if (aiSettings.alertContext === true) {
+    void alertContextFor({ coin_id: data.coin, coin_name: data.name, symbol: data.symbol }, data.price)
+      .then(context => context && message.edit({ embeds: [embed.addFields({ name: 'AI market context', value: context.text.slice(0, 1000) })] }))
+      .catch(() => {});
   }
+}
 
-  for (const { alert, price } of toDeliver) {
-    const context = await contexts.get(alert.coin_id);
-    const embed = new EmbedBuilder()
-      .setTitle(`${alert.symbol} is ${alert.direction} ${formatUsd(Number(alert.target_price))}`)
-      .setDescription(`**${alert.coin_name}** is now **${formatUsd(price)}**.` + (context ? `\n\n${context.text}` : ''))
-      .setColor(alert.direction === 'above' ? '#2ee08a' : '#ff5a76')
-      .setFooter({ text: 'TsukiBot price alert' + (context ? ' · context written by AI' : '') })
-      .setTimestamp();
-    const contextSource = context ? sourcesField(context.sources) : null;
-    if (contextSource) embed.addFields({ ...contextSource, name: 'Source' });
-
-    // Recorded per alert with how it was delivered, so "are DMs actually reaching people" is
-    // answerable rather than guessed at.
-    let delivery = 'dm';
-    let outcome = 'ok';
-
-    try {
-      const user = await client.users.fetch(alert.user_id);
-      await user.send({ embeds: [embed] });
-    }
-    catch {
-      // DMs are closed or the user is gone. Fall back to the channel the alert was created in.
-      delivery = 'channel';
-      try {
-        const channel = await client.channels.fetch(alert.channel_id);
-        if (channel && channel.isTextBased()) {
-          await channel.send({ content: `<@${alert.user_id}>`, embeds: [embed] });
-        }
-      }
-      catch {
-        delivery = 'failed';
-        outcome = 'error';
-        console.log(pc.yellow(`Could not deliver price alert ${alert.alert_id} to user ${alert.user_id}.`));
-      }
-    }
-
-    telemetry.recordSystemEvent('alert-fired', {
-      userId: alert.user_id,
-      channelId: alert.channel_id,
-      subcommand: alert.direction,
-      params: { symbol: alert.symbol, target: String(alert.target_price), delivery },
-      coins: [String(alert.symbol).toUpperCase()],
-      outcome
-    });
+async function alertTools(interaction, sub) {
+  const user = interaction.user;
+  const id = interaction.options.getInteger('id');
+  if (sub === 'test') {
+    try { await user.send('TsukiBot can deliver private alerts here.'); }
+    catch (err) { interaction.failure = err; return interaction.editReply('DM unavailable. Enable DMs or check /alert history.'); }
+    return interaction.editReply('Test DM sent.');
   }
-
-  console.log(pc.green(`Delivered ${toDeliver.length} price alert(s).`));
+  if (sub === 'snooze') {
+    const result = await dbPool.query(`UPDATE tsukibot.pricealerts SET snooze_until=NOW()+$3*INTERVAL '1 minute'
+      WHERE user_id=$1 AND alert_id=$2`, [user.id,id,interaction.options.getInteger('minutes')]);
+    return interaction.editReply(result.rowCount ? 'Alert snoozed.' : 'Alert not found.');
+  }
+  if (sub === 'retry') {
+    const result = await dbPool.query(`UPDATE tsukibot.deliveries SET state='pending',retry_at=NOW(),attempts=0
+      WHERE user_id=$1 AND kind='alert' AND state='failed' AND delivery_id=$2`,[user.id,id]);
+    return interaction.editReply(result.rowCount ? 'Queued for private delivery.' : 'Failed delivery not found.');
+  }
+  const { rows } = await dbPool.query(`SELECT * FROM tsukibot.deliveries WHERE user_id=$1 AND kind='alert'
+    ORDER BY delivery_id DESC LIMIT 10`,[user.id]);
+  return interaction.editReply(rows.map(r => `#${r.delivery_id} · ${r.payload.symbol} ${r.payload.direction} ${market.money(r.payload.target)} · ${market.money(r.payload.price)} · ${r.state} · ${relativeTime(+r.due)}`).join('\n') || 'No deliveries yet.');
 }
 
 
@@ -2956,6 +2923,7 @@ async function postHelp(interaction) {
     devMode ? 'Development uses simulated BTC and ETH prices.' : 'CoinGecko prices normally refresh every 30 minutes.',
     'AI commands send text or charts to Anthropic.',
     aiSettings.coinSuggestions ? 'Public coin suggestions can also use Anthropic.' : '',
+    topic === 'alert' ? (fastAlertsEnabled ? 'Fast checks share a daily limit.' : 'Fast checks are disabled.') : '',
     keys.support || ''
   ].filter(Boolean).join(' ');
   const lines = found ? [
@@ -3729,7 +3697,7 @@ client.on('interactionCreate', async interaction => {
           await listPriceAlerts(interaction);
         } else if (alertSub === 'remove') {
           await removePriceAlert(interaction, opts.getInteger('id'));
-        }
+        } else await alertTools(interaction,alertSub);
         break;
       }
 
