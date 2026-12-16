@@ -1,0 +1,122 @@
+{
+    "_readme": [
+        "TEMPLATE for common/keys.api. Copy this file to common/keys.api and fill in the blanks.",
+        "The file must be strict JSON, so it cannot hold real comments. Every field starting with an",
+        "underscore (_readme, _note, _example) is a note that the bot ignores. You may delete them.",
+        "Secrets are left blank. Every non-secret option is already set to its default value, so",
+        "this file behaves the same as one that leaves those options out.",
+        "Required to start: token (or devToken with -d), tsukibot and dbAddress. All else is optional.",
+        "A command whose key is blank replies that it is not configured.",
+        "Full explanations are in docs/How to set up keys file.txt."
+    ],
+
+    "_note_discord": "token: bot token from the Discord developer portal. devToken: used instead of token when started with -d.",
+    "token": "",
+    "devToken": "",
+
+    "_note_database": "tsukibot: PostgreSQL password. dbAddress: PostgreSQL hostname or IP. dbUser: login, default bigboi when blank (Compose uses tsuki_runtime). dbName: read only by getCoinMeta.js, default tsukibot when blank.",
+    "_example_database": { "tsukibot": "my-db-password", "dbAddress": "127.0.0.1", "dbUser": "tsuki_runtime", "dbName": "tsukibot" },
+    "tsukibot": "",
+    "dbAddress": "",
+    "dbUser": "",
+    "dbName": "",
+
+    "_note_topgg": "dbl: set to yes only if you post server counts to top.gg, and then put the top.gg token in dbots.",
+    "dbl": "no",
+    "dbots": "",
+
+    "_note_services": {
+        "etherscan": "Etherscan API key, for /eth and /gas",
+        "infura": "Infura project key, for ENS lookups",
+        "finnhub": "Finnhub API key, for /stocks",
+        "coinalyze": "Coinalyze API key, for /ls",
+        "cryptocompare": "CryptoCompare API key, sent with CryptoCompare requests when set",
+        "openexchangerates.org": "Open Exchange Rates app id, for the fiat rates used by /convert",
+        "anthropic": "Anthropic API key, for /brief, /why, /ask, /translate and the Explain button under charts",
+        "coingecko": "free CoinGecko Demo API key (strongly recommended; coingeckoDemo is accepted as an alias)",
+        "coingeckoPro": "paid CoinGecko Pro API key; takes priority over the demo key when set"
+    },
+    "etherscan": "",
+    "infura": "",
+    "finnhub": "",
+    "coinalyze": "",
+    "cryptocompare": "",
+    "openexchangerates.org": "",
+    "anthropic": "",
+    "coingecko": "",
+    "coingeckoPro": "",
+
+    "_note_coinmarketcap": "Twelve keys rotated through the day, one per two-hour slot. Any blank slot falls back to coinmarketcapfailover, so a single key in coinmarketcapfailover is enough.",
+    "coinmarketcap1": "",
+    "coinmarketcap2": "",
+    "coinmarketcap3": "",
+    "coinmarketcap4": "",
+    "coinmarketcap5": "",
+    "coinmarketcap6": "",
+    "coinmarketcap7": "",
+    "coinmarketcap8": "",
+    "coinmarketcap9": "",
+    "coinmarketcap10": "",
+    "coinmarketcap11": "",
+    "coinmarketcap12": "",
+    "coinmarketcapfailover": "",
+
+    "_note_admins": "ownerGuild: ID of the one server /usage is registered to; set it before npm run deploy. botAdmins: user IDs allowed to run aggregate /usage reports. dataAdmins: user IDs allowed to read individual activity, sign in to the dashboard, export and prune. The application owner always has full access. IDs are strings.",
+    "_example_admins": { "ownerGuild": "000000000000000000", "botAdmins": ["123456789012345678", "234567890123456789"], "dataAdmins": ["123456789012345678"] },
+    "ownerGuild": "",
+    "botAdmins": [],
+    "dataAdmins": [],
+
+    "usage": {
+        "_note": {
+            "defaults": "what /usage uses when days, limit or timezone are left blank. timezone is an IANA name. days 1-3650, limit 1-50",
+            "images": "false for text-only reports",
+            "creditBudget": "monthly CoinGecko credits on your plan. 10000 is a demo key",
+            "retentionDays": "positive whole number of days to keep usage events. null disables pruning",
+            "recipients": "user IDs that receive the digest, watchdog and error summary DMs. Empty sends to the application owner",
+            "dashboard": "loopback web dashboard. publicUrl is the address you open it at when behind a TLS proxy. tokenTtlHours is session life, 1-720",
+            "digest": "weekly DM. dayOfWeek 0 = Sunday to 6 = Saturday, hour 0-23, in the given timezone",
+            "watchdog": "periodic health checks. intervalMinutes 5-60",
+            "errorSummary": "daily DM of the last 24 hours of failures, at hour 0-23 in the given timezone"
+        },
+        "_example": {
+            "defaults": { "timezone": "America/Chicago", "days": 30, "limit": 15 },
+            "retentionDays": 365,
+            "recipients": ["123456789012345678"],
+            "dashboard": { "enabled": true, "host": "127.0.0.1", "port": 8090, "publicUrl": "https://usage.example.com", "tokenTtlHours": 12 },
+            "digest": { "enabled": true, "dayOfWeek": 1, "hour": 9, "timezone": "America/Chicago" },
+            "errorSummary": { "enabled": true, "hour": 8, "timezone": "America/Chicago" }
+        },
+        "defaults": { "timezone": "UTC", "days": 30, "limit": 15 },
+        "images": true,
+        "creditBudget": 10000,
+        "retentionDays": null,
+        "recipients": [],
+        "dashboard": { "enabled": true, "host": "127.0.0.1", "port": 8090, "publicUrl": "", "tokenTtlHours": 12 },
+        "digest": { "enabled": true, "dayOfWeek": 1, "hour": 9, "timezone": "UTC" },
+        "watchdog": { "enabled": true, "intervalMinutes": 30 },
+        "errorSummary": { "enabled": true, "hour": 8, "timezone": "UTC" }
+    },
+
+    "ai": {
+        "_note": {
+            "perUserDaily": "AI requests one person may make per UTC day. Admins are exempt",
+            "dailyBudgetUsd": "daily spending limit shared by all AI features",
+            "reserveUsd": "amount set aside per request until its real cost is known",
+            "alertContext": "true adds a line of market news to a delivered price alert",
+            "coinSuggestions": "true lets AI suggest matches for coin lookups that found nothing"
+        },
+        "perUserDaily": 15,
+        "dailyBudgetUsd": 10,
+        "reserveUsd": 0.5,
+        "alertContext": false,
+        "coinSuggestions": false
+    },
+
+    "_note_branding": "Optional. brand: name shown in /help, default TsukiBot. repository: link the repository command replies with. support: support server invite or contact shown in help and error messages. donations: text the donations command replies with.",
+    "_example_branding": { "brand": "MyBot", "repository": "https://github.com/me/mybot", "support": "https://discord.gg/example", "donations": "Donate at https://example.com/donate" },
+    "brand": "",
+    "repository": "",
+    "support": "",
+    "donations": ""
+}
