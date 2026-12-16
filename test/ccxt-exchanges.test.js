@@ -17,7 +17,7 @@ const ccxt = require('ccxt');
 
   -------------------------------------------- */
 
-const FILES = ['main.js', 'getCoinsCG.js', 'getCoinMeta.js', 'coingecko-onchain.js'];
+const FILES = ['main.js', 'getCoinsCG.js', 'coingecko-onchain.js'];
 
 test('every ccxt exchange the bot constructs exists in the installed ccxt', () => {
   const used = new Set();

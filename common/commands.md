@@ -84,7 +84,7 @@ Get total crypto market cap and BTC dominance, or market cap details for a speci
 + `coin` *(optional)* — ticker, name, or market cap rank. Omit it for the global total.
 
 ### `/info <coin>`
-Get a coin's description and purpose.
+Get a coin's description and purpose, fetched from CoinGecko when asked.
 + `coin` *(required)* — ticker, name, or market cap rank.
 
 ### `/movers`

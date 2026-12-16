@@ -79,7 +79,7 @@ const schedule = require('node-schedule');
 const pc = require('picocolors');
 
 // Read in and initialize all files
-let keys, metadata, tagsJSON;
+let keys, tagsJSON;
 // Keep the snapshot timestamp separate from the time we loaded it off disk. Commands can
 // show how old a quote is even when the last refresh failed and we kept the previous cache.
 let cacheUpdatedAt = 0, cmcUpdatedAt = 0, lastJobScan = 0, lastOwnerDM = 0, assetIndex;
@@ -657,14 +657,14 @@ async function getStocks(symbol, channel) {
 //------------------------------------------
 //------------------------------------------
 
-// Function to grab coin purpose and description data from cached CoinGecko metadata
+// Function to grab a coin's purpose and description from CoinGecko, fetched on demand and kept for a day
+
+const coinDescriptions = require('./src/coin-description').createCoinDescriptions({ cgFetch: (path) => cgFetch(path) });
 
 async function getCoinDescription(input, channel) {
   const coin = await resolveCoin(input);
   if (!coin) return channel.send(await coinNotFoundMessage(input, { interaction: channel.interaction, command: 'info' }));
-  // A brand new coin can be in the tickers cache but missing from the metadata cache.
-  const meta = metadata.data.find(entry => entry.slug === coin.id);
-  const text = meta?.description || 'Description unavailable. See https://www.coingecko.com/en/coins/' + encodeURIComponent(coin.id);
+  const text = await coinDescriptions.get(coin.id) || 'Description unavailable. See https://www.coingecko.com/en/coins/' + encodeURIComponent(coin.id);
   const thumb = safeImageUrl(coin.image);
   // check against discord's embed description size limit and cleanly split if necessary
   for (const page of chunkString(text, 3900)) {
@@ -5399,10 +5399,6 @@ function initializeFiles() {
   cgCoinList = Array.isArray(cgCoinList) ? cgCoinList.filter(c => c?.id && c.symbol && c.name) : [];
   // server tags from the old JSON file, imported once by prepareStorage
   tagsJSON = devMode ? {tags:[]} : json('tags.json',{tags:[]});
-  //coin metadata
-  metadata = json('./common/metadata.json',{data:[]}, true);
-  if (!Array.isArray(metadata?.data)) metadata = {data:[]};
-  metadata.data = metadata.data.filter(c => c?.slug);
   //api keys
   const keysPath = process.env.TSUKIBOT_KEYS_FILE || './common/keys.api';
   if (process.env.TSUKIBOT_KEYS_FILE && !fs.existsSync(keysPath)) {

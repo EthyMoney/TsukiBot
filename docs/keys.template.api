@@ -14,12 +14,11 @@
     "token": "",
     "devToken": "",
 
-    "_note_database": "tsukibot: PostgreSQL password. dbAddress: PostgreSQL hostname or IP. dbUser: login, default bigboi when blank (Compose uses tsuki_runtime). dbName: read only by getCoinMeta.js, default tsukibot when blank.",
-    "_example_database": { "tsukibot": "my-db-password", "dbAddress": "127.0.0.1", "dbUser": "tsuki_runtime", "dbName": "tsukibot" },
+    "_note_database": "tsukibot: PostgreSQL password. dbAddress: PostgreSQL hostname or IP. dbUser: login, default bigboi when blank (Compose uses tsuki_runtime).",
+    "_example_database": { "tsukibot": "my-db-password", "dbAddress": "127.0.0.1", "dbUser": "tsuki_runtime" },
     "tsukibot": "",
     "dbAddress": "",
     "dbUser": "",
-    "dbName": "",
 
     "_note_topgg": "dbl: set to yes only if you post server counts to top.gg, and then put the top.gg token in dbots.",
     "dbl": "no",

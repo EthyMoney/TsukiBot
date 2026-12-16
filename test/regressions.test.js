@@ -22,7 +22,7 @@ const stockHint = require('../src/stock-hint');
 const { createFeatureHealth } = require('../src/feature-health');
 const onchain = require('../coingecko-onchain');
 const coinsReloader = require('../getCoinsCG');
-const coinMeta = require('../getCoinMeta');
+const coinDescription = require('../src/coin-description');
 const database = require('../test-support/database');
 
 /* --------------------------------------------
@@ -471,7 +471,7 @@ test('coingecko-onchain rejects URLs, tx hashes, slugs, and non-positive prices'
   assert.equal(onchain.isLikelyContractAddress('0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984'), true);
 });
 
-test('getCoinsCG filters invalid entries and writes atomically; getCoinMeta handles missing markers & links', async () => {
+test('getCoinsCG filters invalid entries and writes atomically; coin descriptions turn links into Markdown', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsuki-test-'));
   const outFile = path.join(tmpDir, 'coinsCG.json');
   try {
@@ -494,9 +494,45 @@ test('getCoinsCG filters invalid entries and writes atomically; getCoinMeta hand
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  assert.equal(coinMeta.between('hello world', '<missing>', '</a>'), '');
   assert.equal(
-    coinMeta.formatDescription('<p>Read <a class="x" href="https://example.org/docs">the docs</a> now.</p>'),
+    coinDescription.formatDescription('<p>Read <a class="x" href="https://example.org/docs">the docs</a> now.</p>'),
     'Read [the docs](https://example.org/docs) now.'
   );
+});
+
+test('coin descriptions are fetched once per coin, shared between callers and cached', async () => {
+  let calls = 0;
+  let clock = 0;
+  const responses = {
+    bitcoin: { ok: true, status: 200, json: async () => ({ description: { en: '<b>Digital</b> <a href="https://bitcoin.org">cash</a>' } }) },
+    ghost: { ok: false, status: 404, json: async () => ({}) },
+    limited: { ok: false, status: 429, json: async () => ({}) }
+  };
+  const descriptions = coinDescription.createCoinDescriptions({
+    cgFetch: async (path) => {
+      calls++;
+      assert.match(path, /^\/coins\/[a-z]+\?.*market_data=false/);
+      return responses[path.split('/')[2].split('?')[0]];
+    },
+    now: () => clock
+  });
+
+  const [a, b] = await Promise.all([descriptions.get('bitcoin'), descriptions.get('bitcoin')]);
+  assert.equal(a, 'Digital [cash](https://bitcoin.org)');
+  assert.equal(b, a);
+  assert.equal(calls, 1);
+  await descriptions.get('bitcoin');
+  assert.equal(calls, 1);
+  clock = 25 * 60 * 60 * 1000;
+  await descriptions.get('bitcoin');
+  assert.equal(calls, 2);
+
+  assert.equal(await descriptions.get('ghost'), '');
+  // A failure is retried after a short wait, not held for the full day.
+  assert.equal(await descriptions.get('limited'), '');
+  await descriptions.get('limited');
+  assert.equal(calls, 4);
+  clock += 6 * 60 * 1000;
+  await descriptions.get('limited');
+  assert.equal(calls, 5);
 });

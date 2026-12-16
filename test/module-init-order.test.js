@@ -24,7 +24,7 @@ const path = require('node:path');
 
   -------------------------------------------- */
 
-const FILES = ['main.js', 'deploy-commands.js', 'getCoinsCG.js', 'getCoinMeta.js', 'coingecko-onchain.js'];
+const FILES = ['main.js', 'deploy-commands.js', 'getCoinsCG.js', 'coingecko-onchain.js'];
 
 /** Collects `const`/`let` bindings declared at module scope, with the line each appears on. */
 function collectTopLevelBindings(source) {

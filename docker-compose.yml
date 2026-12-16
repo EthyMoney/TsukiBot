@@ -13,7 +13,6 @@
 #  Postgres runs the init scripts only when it finds an empty data directory.
 #  Optional:
 #    - Set APP_UID / APP_GID in .env if your host user differs from 1000:1000.
-#    - Seed coin descriptions once with: docker compose run --rm bot node getCoinMeta.js
 #    - Usage dashboard listens on 127.0.0.1:8090 inside the bot container; reach it
 #      through a trusted TLS reverse proxy or port-forward / ssh tunnel.
 # ---------------------------------------------------------------------------

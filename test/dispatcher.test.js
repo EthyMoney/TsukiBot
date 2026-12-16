@@ -81,8 +81,7 @@ test('every registered slash path finishes its response with external services o
       usage: { dashboard: { enabled: false }, images: false },
       coinalyze: 'fake'
     }),
-    './common/metadata.json': '{bad',
-    './common/coinsCG.json': '[]'
+    './common/coinsCG.json': '{bad'
   };
   const readfile = {
     mkdirSync() {},
@@ -217,8 +216,8 @@ test('every registered slash path finishes its response with external services o
     'usageInsights=createInsights({reports:telemetryReports,telemetry,send:async()=>{},getBudget:()=>0,config:{}})',
     ctx
   );
-  assert.equal(vm.runInNewContext('metadata.data.length',ctx),0);
-  assert.ok(Object.keys(mem).some(p => p.includes('metadata.json.bad-')));
+  assert.equal(vm.runInNewContext('cgCoinList.length',ctx),0);
+  assert.ok(Object.keys(mem).some(p => p.includes('coinsCG.json.bad-')));
   await vm.runInNewContext('prepareStorage()',ctx);
   assert.equal(vm.runInNewContext('dbReady',ctx),true,logs.join(' '));
   const handle = main.listeners('interactionCreate')[0];

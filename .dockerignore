@@ -60,7 +60,6 @@ LICENSE
 # pm2 ecosystem files: the container is supervised by docker's restart policy,
 # not pm2.
 process.json
-metaProcess.json
 
 # --- runtime output / local state -------------------------------------------
 # ~55 saved chart screenshots; the container recreates
