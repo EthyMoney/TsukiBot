@@ -68,6 +68,8 @@ function init({ dbPool, info, error } = {}) {
   buffer = [];
   droppedEvents = 0;
   warnedAboutFailure = false;
+  lastFlushAt = 0;
+  writes.clear();
 }
 
 /* --------------------------------------------------------------------------
@@ -127,6 +129,21 @@ const COIN_OPTION_NAMES = new Set(['coin', 'coins', 'coin1', 'coin2', 'from', 't
 // Quote currencies stripped off a trading pair so "BTCUSDT" counts as BTC.
 const QUOTE_SUFFIXES = ['USDT', 'USDC', 'BUSD', 'TUSD', 'PERP', 'USD', 'BTC', 'ETH', 'EUR', 'GBP'];
 
+// Single-asset tickers whose names naturally end in a quote currency (WBTC, WETH, STETH, FDUSD...)
+// and must not be stripped down to "W", "ST", or "FD".
+const PROTECTED_TICKERS = new Set([
+  'WBTC', 'WETH', 'STETH', 'WSTETH', 'CBETH', 'RETH', 'WEETH', 'EZETH', 'METH', 'RSETH',
+  'TBTC', 'CBBTC', 'LBTC', 'FBTC', 'SBTC',
+  'PYUSD', 'FDUSD', 'CRVUSD', 'GUSD', 'LUSD', 'TUSD', 'BUSD', 'SUSD', 'USDE', 'USDD', 'RLUSD',
+  'USDT', 'USDC', 'EURC', 'EURT', 'EURS', 'PAXG'
+]);
+
+const PUBLIC_COIN_COMMANDS = new Set([
+  'price', 'funding', 'ath', 'mc', 'info', 'compare', 'why', 'cg', 'cmc', 'cc', 'convert', 'c'
+]);
+
+const MAX_INFLIGHT_WRITES = 4;
+
 /**
  * Flattens an interaction's options into a plain object, walking into
  * subcommands and subcommand groups.
@@ -175,6 +192,17 @@ function normalizeCoinToken(raw) {
   let token = raw.trim().toUpperCase();
   if (!token) return null;
 
+  // Autocomplete emits exact CoinGecko IDs ("id:wrapped-bitcoin") or fiat codes ("fiat:eur").
+  // Preserve multi-part IDs verbatim rather than splitting on hyphens or stripping quote suffixes.
+  if (token.startsWith('ID:')) {
+    const id = token.slice(3);
+    return /^[A-Z0-9._-]{1,64}$/.test(id) ? id : null;
+  }
+  if (token.startsWith('FIAT:')) {
+    const code = token.slice(5);
+    return /^[A-Z]{2,6}$/.test(code) ? code : null;
+  }
+
   // "binance:btcusdt" -> "btcusdt"
   if (token.includes(':')) token = token.slice(token.lastIndexOf(':') + 1);
   // "btc/usd" or "btc-usd" -> "btc"
@@ -184,6 +212,7 @@ function normalizeCoinToken(raw) {
   // Contract addresses are not tickers; each one would otherwise be its own "coin".
   if (/^0X[0-9A-F]{20,}$/.test(token)) return null;
   if (!/^[A-Z0-9.]{1,20}$/.test(token)) return null;
+  if (PROTECTED_TICKERS.has(token)) return token;
 
   // "btcusdt" -> "btc", but never reduce a ticker to nothing.
   for (const suffix of QUOTE_SUFFIXES) {
@@ -292,15 +321,17 @@ let lastFlushAt = 0;
 const writes = new Set();
 
 /**
- * Writes everything currently buffered. Safe to call at any time, including
- * concurrently with itself: the buffer is swapped out before the await.
- * @returns {Promise<number>} rows written
+ * Writes everything currently buffered and waits for any already-in-flight
+ * batches so callers (like /usage reports and shutdown) see committed rows.
+ * @returns {Promise<number>} rows written by this flush call
  */
-function flush() {
+async function flush() {
+  const inflight = [...writes];
   const work = writeBatch();
   writes.add(work);
   work.finally(() => writes.delete(work));
-  return work;
+  const [written] = await Promise.all([work, ...inflight]);
+  return written;
 }
 
 // Remove pending keystrokes and buffered events before /privacy deletes the saved rows.
@@ -352,6 +383,17 @@ async function writeBatch() {
   }
 }
 
+function clampText(value, max) {
+  if (value === null || value === undefined) return null;
+  const s = String(value);
+  return s.length > max ? s.slice(0, max) : s;
+}
+
+function clampDuration(value) {
+  if (!Number.isFinite(value)) return null;
+  return Math.max(0, Math.min(2147483647, Math.round(value)));
+}
+
 /**
  * Queues one event. Fire and forget: never awaited by a command handler.
  * @param {object} event
@@ -360,23 +402,32 @@ function record(event) {
   if (!pool) return;
   buffer.push({
     occurredAt: event.occurredAt || new Date(),
-    eventType: event.eventType || 'command',
-    command: event.command,
-    subcommand: event.subcommand || null,
-    userId: event.userId,
-    username: event.username || null,
-    guildId: event.guildId || null,
-    guildName: event.guildName || null,
-    channelId: event.channelId || null,
+    eventType: clampText(event.eventType || 'command', 16),
+    command: clampText(event.command || 'unknown', 64),
+    subcommand: clampText(event.subcommand, 96),
+    userId: clampText(event.userId || 'unknown', 45),
+    username: clampText(event.username, 64),
+    guildId: clampText(event.guildId, 45),
+    guildName: clampText(event.guildName, 120),
+    channelId: clampText(event.channelId, 45),
     params: event.params && Object.keys(event.params).length ? event.params : null,
-    coins: event.coins || null,
-    outcome: event.outcome || 'ok',
-    errorKind: event.errorKind || null,
-    durationMs: Number.isFinite(event.durationMs) ? Math.round(event.durationMs) : null
+    coins: event.coins && event.coins.length ? event.coins : null,
+    outcome: clampText(event.outcome || 'ok', 16),
+    errorKind: clampText(event.errorKind, 160),
+    durationMs: clampDuration(event.durationMs)
   });
 
-  if (buffer.length >= MAX_BUFFER) void flush();
-  else scheduleFlush();
+  if (buffer.length >= MAX_BUFFER) {
+    if (writes.size < MAX_INFLIGHT_WRITES) {
+      void flush();
+    } else {
+      // Pool is saturated by stalled inserts; shed oldest buffered rows rather than OOMing.
+      const overflow = buffer.splice(0, buffer.length - MAX_BUFFER);
+      droppedEvents += overflow.length;
+    }
+  } else {
+    scheduleFlush();
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -399,10 +450,15 @@ function describeActor(interaction) {
 }
 
 // Provider error messages can echo a private command argument or a URL containing an API
-// key. Keep a Discord error code or the error type for grouping failures in /usage.
+// key. Keep a Discord/system error code or the error type for grouping failures in /usage.
 function safeError(err) {
-  return typeof err.code === 'number' ? classifyError(err) : String(err.name || 'Error').slice(0, 64);
+  if (!err) return 'unknown';
+  if (typeof err.code === 'number') return classifyError(err);
+  if (typeof err.code === 'string' && /^[A-Z0-9_]{2,32}$/i.test(err.code)) return err.code;
+  return String(err.name || 'Error').slice(0, 64);
 }
+
+const SAFE_COIN_TOKEN_RE = /^(?:id:[a-z0-9._-]{1,64}|fiat:[a-z]{2,6}|[a-z0-9]{1,10}(?:[/:.-][a-z0-9]{1,12})?)$/i;
 
 /**
  * Records a completed slash command.
@@ -420,19 +476,23 @@ function recordCommand(interaction, result = {}) {
     // Never persist free text or the contents of a private command.
     const params = {};
     if (command === 'price' && raw.exchange) params.exchange = raw.exchange;
-    if (['price', 'funding', 'ath', 'mc', 'info', 'compare', 'why', 'cg'].includes(command)) {
-      for (const key of ['coin', 'coin1', 'coin2', 'coins', 'vs']) {
-        const symbols = String(raw[key] || '').split(/\s+/).filter(v => /^[a-z0-9]{1,10}$/i.test(v));
+    if (PUBLIC_COIN_COMMANDS.has(command)) {
+      for (const key of ['coin', 'coin1', 'coin2', 'coins', 'vs', 'from', 'to']) {
+        if (typeof raw[key] !== 'string') continue;
+        const symbols = raw[key].split(/[\s,]+/).filter(v => SAFE_COIN_TOKEN_RE.test(v));
         if (symbols.length) params[key] = symbols.slice(0, 25).join(' ');
       }
     }
+    const coinSource = PUBLIC_COIN_COMMANDS.has(command)
+      ? (command === 'c' ? { ...params, query: raw.query } : params)
+      : {};
     record({
       eventType: 'command',
       command,
       subcommand,
       ...describeActor(interaction),
       params,
-      coins: extractCoins(command, params),
+      coins: extractCoins(command, coinSource),
       outcome: result.outcome || 'ok',
       errorKind: result.error ? safeError(result.error) : null,
       durationMs: result.durationMs
@@ -493,15 +553,16 @@ function recordAutocomplete(interaction) {
     const focused = interaction.options.getFocused(true);
     const query = String(focused.value || '');
     const command = interaction.commandName;
-    const key = `${interaction.user.id}|${command}|${focused.name}`;
+    const userId = interaction.user ? interaction.user.id : 'unknown';
+    const key = `${userId}|${command}|${focused.name}`;
 
     const previous = pendingAutocomplete.get(key);
     if (previous) {
       clearTimeout(previous.timer);
       const older = previous.query;
-      const continuation = query.startsWith(older) || older.startsWith(query);
-      // An unrelated query means the earlier search finished; keep it.
-      if (!continuation) record(previous.event);
+      const continuation = query && (query.startsWith(older) || older.startsWith(query));
+      // An unrelated query (or clearing a non-empty search) means the earlier search finished.
+      if (!continuation && older) record(previous.event);
     }
 
     const event = {
@@ -579,14 +640,37 @@ function recordSystemEvent(command, details = {}) {
 async function shutdown() {
   for (const [key, pending] of pendingAutocomplete) {
     clearTimeout(pending.timer);
-    if (pending.query) record(pending.event);
+    if (pending.query) {
+      buffer.push({
+        occurredAt: pending.event.occurredAt || new Date(),
+        eventType: clampText(pending.event.eventType || 'autocomplete', 16),
+        command: clampText(pending.event.command || 'unknown', 64),
+        subcommand: clampText(pending.event.subcommand, 96),
+        userId: clampText(pending.event.userId || 'unknown', 45),
+        username: clampText(pending.event.username, 64),
+        guildId: clampText(pending.event.guildId, 45),
+        guildName: clampText(pending.event.guildName, 120),
+        channelId: clampText(pending.event.channelId, 45),
+        params: pending.event.params && Object.keys(pending.event.params).length ? pending.event.params : null,
+        coins: null,
+        outcome: clampText(pending.event.outcome || 'ok', 16),
+        errorKind: null,
+        durationMs: null
+      });
+    }
     pendingAutocomplete.delete(key);
   }
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  return flush();
+  let total = 0;
+  // Drain any in-flight batches as well as the remaining buffer so nothing is lost on exit.
+  const inflight = [...writes];
+  if (buffer.length > 0) total += await flush();
+  const settled = await Promise.all(inflight);
+  for (const n of settled) total += Number(n) || 0;
+  return total;
 }
 
 /**

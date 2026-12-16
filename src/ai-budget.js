@@ -22,8 +22,14 @@ function observe(usage) {
 // Reserve before contacting the provider. Keep unresolved reservations through the UTC
 // day when the provider may have charged for a request without returning its usage.
 async function run(pool, limits, owner, operation, sumUsage) {
-  const { dailyBudgetUsd, perUserDaily, reserveUsd } = limits;
-  const amount = Math.min(reserveUsd, dailyBudgetUsd);
+  const dailyBudgetUsd = Number(limits?.dailyBudgetUsd);
+  const perUserDaily = Number(limits?.perUserDaily);
+  const reserveUsd = Number(limits?.reserveUsd);
+  if (!Number.isFinite(dailyBudgetUsd) || dailyBudgetUsd <= 0 ||
+      !Number.isFinite(perUserDaily) || perUserDaily <= 0 ||
+      !Number.isFinite(reserveUsd) || reserveUsd <= 0) {
+    throw new RangeError('AI budget limits must be positive finite numbers');
+  }
   // Check the remaining budget and reserve a place under the same lock across all workers.
   // Admins and shared background jobs have no owner here, but still count towards spend.
   const id = await transaction(pool, 'ai-budget', async (db) => {
@@ -35,10 +41,12 @@ async function run(pool, limits, owner, operation, sumUsage) {
       WHERE created_at >= date_trunc('day',NOW(),'UTC')`,
       [owner]
     );
+    const spend = Number(usage.spend);
     if (owner && Number(usage.requests) >= perUserDaily) {
-      throw Object.assign(new Error('Daily user allowance exhausted'), { code: 'AI_LIMIT' });
+      throw Object.assign(new Error('Daily user allowance exhausted'), { code: 'AI_LIMIT', ownerId: owner });
     }
-    if (Number(usage.spend) + amount > dailyBudgetUsd + 1e-9) {
+    const amount = Math.min(reserveUsd, dailyBudgetUsd);
+    if (!Number.isFinite(spend) || spend + amount > dailyBudgetUsd + 1e-9) {
       throw Object.assign(new Error('Daily budget exhausted'), { code: 'AI_BUDGET' });
     }
     const { rows } = await db.query('INSERT INTO tsukibot.ai_usage(owner_id,estimate) VALUES ($1,$2) RETURNING id', [
@@ -49,16 +57,34 @@ async function run(pool, limits, owner, operation, sumUsage) {
   });
   const usages = [];
   let result;
+  let failed = false;
+  let failure;
   try {
     result = await observations.run(usages, operation);
     return result;
+  } catch (err) {
+    failed = true;
+    failure = err;
+    throw err;
   } finally {
     // The returned total already includes the observed calls. Adding both would bill them twice.
     const cost = usages.length ? sumUsage(usages).costUsd : result?.usage?.costUsd;
     if (Number.isFinite(cost) && cost >= 0) {
-      await pool.query('UPDATE tsukibot.ai_usage SET estimate=$2,settled=true WHERE id=$1', [id, cost]);
+      await pool
+        .query('UPDATE tsukibot.ai_usage SET estimate=$2,settled=true WHERE id=$1', [id, cost])
+        .catch(() => {});
+    } else if (failed && usages.length === 0 && isRefundablePreProviderFailure(failure)) {
+      // Provider rejected before generating or we never reached it; release the unused slot.
+      await pool.query('DELETE FROM tsukibot.ai_usage WHERE id=$1', [id]).catch(() => {});
     }
   }
+}
+
+function isRefundablePreProviderFailure(err) {
+  if (!err) return false;
+  if (err.status === 400 || err.status === 401 || err.status === 403 || err.status === 429) return true;
+  const name = String(err.name || '');
+  return ['RateLimitError', 'AuthenticationError', 'PermissionDeniedError', 'BadRequestError', 'APIConnectionError'].includes(name);
 }
 
 // If two people ask about the same price move at once, share the work in this process.

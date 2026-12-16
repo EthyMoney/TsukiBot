@@ -11,7 +11,7 @@
 
 'use strict';
 
-const { formatUsd, numberWithCommas } = require('./util/format');
+const { formatUsd, numberWithCommas, sanitizeDiscordText } = require('./util/format');
 
 function validPrice(value) {
   return Number.isFinite(value) && value > 0;
@@ -35,16 +35,17 @@ function fresh(coin, fallback, age, now = Date.now()) {
 // A successful HTTP response can still leave us with half the market. Check BTC and ETH
 // on the first load too. Cap the old size at the configured page count so deliberately
 // lowering CG_MAX_PAGES doesn't cause every subsequent refresh to be rejected.
-function validateSnapshot(rows, previousSize, maxPages, age, now = Date.now()) {
-  const floor = Math.min(previousSize, maxPages * 250) * 0.7;
+function validateSnapshot(rows, previousSize, maxPages, age, now = Date.now(), fallbackTime = now) {
+  const floor = previousSize > 0 ? Math.min(previousSize, maxPages * 250) * 0.7 : 2;
   if (
+    !Array.isArray(rows) ||
     rows.length < floor ||
     rows.some((c) => ![c?.id, c?.symbol, c?.name].every((v) => typeof v === 'string' && v.trim())) ||
     ['bitcoin', 'ethereum'].some(
       (id) =>
         !fresh(
           rows.find((c) => c.id === id),
-          now,
+          fallbackTime,
           age,
           now
         )
@@ -68,13 +69,16 @@ function indexAssets(markets, listing) {
     ranks = new Map();
   function add(map, key, coin) {
     if (!key) return;
-    key = key.toLowerCase();
+    key = key.trim().toLowerCase();
+    if (!key) return;
     if (!map.has(key)) map.set(key, []);
     map.get(key).push(coin);
   }
   for (const coin of [...markets, ...listing]) {
-    if (![coin?.id, coin?.symbol, coin?.name].every((v) => typeof v === 'string' && v.trim()) || byId.has(coin.id)) continue;
-    byId.set(coin.id, coin);
+    if (![coin?.id, coin?.symbol, coin?.name].every((v) => typeof v === 'string' && v.trim())) continue;
+    const idKey = coin.id.trim().toLowerCase();
+    if (byId.has(idKey)) continue;
+    byId.set(idKey, coin);
     add(symbols, coin.symbol, coin);
     add(names, coin.name, coin);
     if (coin.market_cap_rank) ranks.set(String(coin.market_cap_rank), coin);
@@ -87,8 +91,10 @@ function indexAssets(markets, listing) {
     // Autocomplete gives us an exact id. For typed input, an exact symbol wins over a
     // name or rank (even numbers can be tickers). A substring match here would send
     // "bit" to some random token.
-    if (q.startsWith('id:')) return [byId.get(q.slice(3))].filter(Boolean);
-    return symbols.get(q) || names.get(q) || [byId.get(q) || ranks.get(q)].filter(Boolean);
+    if (q.startsWith('id:')) return [byId.get(q.slice(3).trim())].filter(Boolean);
+    const list = symbols.get(q) || names.get(q);
+    if (list) return [...list];
+    return [byId.get(q) || ranks.get(q)].filter(Boolean);
   }
   return { byId, matches };
 }
@@ -114,21 +120,26 @@ function quotePages(header, rows, limit = 2000) {
 function money(n) {
   if (!Number.isFinite(n)) return 'n/a';
   if (n === 0) return '$0';
-  return Math.abs(n) < 0.01 ? '$' + Number(n.toPrecision(6)) : formatUsd(n);
+  if (Math.abs(n) < 0.01) {
+    const sign = n < 0 ? '-' : '';
+    return sign + '$' + Number(Math.abs(n).toPrecision(6));
+  }
+  return formatUsd(n);
 }
 
 function row(symbol, price, change) {
   const percent = Number.isFinite(change) ? change.toFixed(2) + '%' : 'n/a';
-  return '• **' + symbol.replace(/[\r\n`*_]/g, '').slice(0, 160) + '**  ' + money(price) + '  (' + percent + ')';
+  return '• **' + sanitizeDiscordText(symbol, 160) + '**  ' + money(price) + '  (' + percent + ')';
 }
 
 // /price uses the same ccxt ticker shape across all six exchanges. Pick a default only
 // when the caller left the quote currency blank. A USD pair and a USDT pair can trade
 // at different prices, so quietly retrying with the other one gives the wrong answer.
 async function exchangeQuote(client, venue, base, vs) {
+  if (typeof base !== 'string') return null;
   base = base.trim().toUpperCase();
   const quote =
-    vs?.trim().toUpperCase() ||
+    (typeof vs === 'string' ? vs.trim().toUpperCase() : '') ||
     (base === 'BTC' || venue === 'bitmex' ? (['binance', 'poloniex'].includes(venue) ? 'USDT' : 'USD') : 'BTC');
   if (![base, quote].every((c) => /^[A-Z0-9]{1,24}$/.test(c))) return null;
   let symbol = base + '/' + quote;
@@ -144,8 +155,9 @@ async function exchangeQuote(client, venue, base, vs) {
     symbol = markets[0].symbol;
   }
   const ticker = await client.fetchTicker(symbol);
-  if (!validPrice(ticker.last) || (ticker.symbol && ticker.symbol !== symbol)) return null;
+  if (!ticker || !validPrice(ticker.last) || (ticker.symbol && ticker.symbol !== symbol)) return null;
   const change = Number.isFinite(ticker.percentage) ? ' (' + ticker.percentage.toFixed(2) + '%)' : '';
+  const ts = Number.isFinite(ticker.timestamp) && ticker.timestamp > 0 ? ticker.timestamp : Date.now();
   return (
     '**' +
     venue +
@@ -157,7 +169,7 @@ async function exchangeQuote(client, venue, base, vs) {
     quote +
     change +
     ' · <t:' +
-    Math.floor((ticker.timestamp || Date.now()) / 1000) +
+    Math.floor(ts / 1000) +
     ':R>'
   );
 }

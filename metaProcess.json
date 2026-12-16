@@ -14,13 +14,11 @@
         "chartscreens",
         "stuff"
       ],
-      "args": [
-        "--color"
-      ],
       "env": {
-        "DEBUG_COLORS": true
+        "NODE_ENV": "production",
+        "FORCE_COLOR": "1"
       },
-      "node-args": [
+      "node_args": [
         "--max-old-space-size=6144"
       ]
     }

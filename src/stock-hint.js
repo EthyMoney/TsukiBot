@@ -26,11 +26,14 @@
 
   -------------------------------------------- */
 
+const { sanitizeDiscordText } = require('./util/format');
+
 const CACHE_MS = 12 * 60 * 60 * 1000;
 const ERROR_CACHE_MS = 5 * 60 * 1000;
 const TIMEOUT_MS = 3000;
 const MIN_GAP_MS = 1100;
 const MAX_CACHE_ENTRIES = 2000;
+const MAX_QUEUE_DEPTH = 8;
 
 /** Security types /stocks can quote. */
 const STOCK_TYPES = new Set(['Common Stock', 'ADR', 'ETP', 'REIT']);
@@ -65,6 +68,10 @@ function isStockSymbol(symbol) {
   return typeof symbol === 'string' && /^[A-Z0-9][A-Z0-9.-]{0,11}$/.test(symbol);
 }
 
+function normalizeTicker(text) {
+  return String(text || '').toUpperCase().replace(/[^A-Z0-9.-]+/g, '').trim();
+}
+
 /**
  * Picks the listing a query clearly names out of Finnhub search results, or null.
  * @param {string} query what the user typed
@@ -72,16 +79,17 @@ function isStockSymbol(symbol) {
  * @returns {{symbol: string, name: string, byTicker: boolean}|null}
  */
 function pickStock(query, results) {
+  const rawTicker = normalizeTicker(query);
   const wanted = normalizeName(query);
-  if (wanted.length < 2) return null;
-  const aliased = ALIASES[wanted.replace(/ /g, '')];
+  if (wanted.length < 2 && rawTicker.length < 2) return null;
+  const aliased = ALIASES[wanted.replace(/ /g, '')] || ALIASES[rawTicker];
   const listings = (results || []).filter(r => r && typeof r.symbol === 'string' && !r.symbol.includes('.')
     && STOCK_TYPES.has(r.type) && isStockSymbol(r.symbol.toUpperCase()));
-  const compact = wanted.replace(/ /g, '');
-  const match = listings.find(r => r.symbol.toUpperCase() === (aliased || compact))
-    || listings.find(r => normalizeName(r.description) === wanted);
+  const tickerTarget = aliased || (rawTicker && !String(query || '').trim().includes(' ') ? rawTicker : wanted.replace(/ /g, ''));
+  const match = listings.find(r => r.symbol.toUpperCase() === tickerTarget)
+    || (wanted.length >= 2 ? listings.find(r => normalizeName(r.description) === wanted) : null);
   if (!match) return null;
-  const byName = !aliased && normalizeName(match.description) === wanted;
+  const byName = !aliased && wanted.length >= 2 && normalizeName(match.description) === wanted;
   return { symbol: match.symbol.toUpperCase(), name: String(match.description || match.symbol).trim(), byTicker: !aliased && !byName };
 }
 
@@ -91,7 +99,9 @@ function pickStock(query, results) {
  * @returns {string}
  */
 function formatStockHint(stock) {
-  return `Looking for the stock **${stock.name} (${stock.symbol})**? Crypto commands only know coins; use \`/stocks ${stock.symbol}\`.`;
+  const name = sanitizeDiscordText(stock.name, 80);
+  const sym = sanitizeDiscordText(stock.symbol, 16).toUpperCase();
+  return `Looking for the stock **${name} (${sym})**? Crypto commands only know coins; use \`/stocks ${sym}\`.`;
 }
 
 const BUTTON_PREFIX = 'stocks:';
@@ -112,13 +122,15 @@ function parseStockButtonId(customId) {
  * @param {{client: {symbolSearch: Function}|null, now?: () => number, sleep?: (ms: number) => Promise<void>, timeoutMs?: number, minGapMs?: number}} options
  *   client is the Finnhub DefaultApi; without one every lookup answers null.
  */
-function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), timeoutMs = TIMEOUT_MS, minGapMs = MIN_GAP_MS }) {
+function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r => { const t = setTimeout(r, ms); if (t.unref) t.unref(); }), timeoutMs = TIMEOUT_MS, minGapMs = MIN_GAP_MS, maxQueue = MAX_QUEUE_DEPTH }) {
   const cache = new Map(); // normalized query -> { stock, expires }
   const pending = new Map(); // normalized query -> Promise, so one query is searched once at a time
   let queue = Promise.resolve();
+  let queueDepth = 0;
   let lastCallAt = -Infinity;
 
   function remember(key, stock, ttl) {
+    cache.delete(key);
     if (cache.size >= MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
     cache.set(key, { stock, expires: now() + ttl });
   }
@@ -128,6 +140,7 @@ function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r 
     return new Promise(resolve => {
       let settled = false;
       const timer = setTimeout(() => { settled = true; resolve({ error: true }); }, timeoutMs);
+      if (timer.unref) timer.unref();
       try {
         client[method](...args, (error, data) => {
           if (settled) return;
@@ -143,16 +156,25 @@ function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r 
     });
   }
 
-  /** Runs Finnhub calls one at a time, at least minGapMs apart. */
+  /** Runs Finnhub calls one at a time, at least minGapMs apart; drops work when the queue is saturated. */
   function throttled(method, ...args) {
+    if (queueDepth >= maxQueue) return Promise.resolve({ error: true, saturated: true });
+    queueDepth++;
     const run = queue.then(async () => {
       const wait = lastCallAt + minGapMs - now();
       if (wait > 0) await sleep(wait);
       lastCallAt = now();
       return call(method, args);
-    });
+    }).finally(() => { queueDepth--; });
     queue = run.catch(() => { });
     return run;
+  }
+
+  function cacheKeyFor(query) {
+    const byName = normalizeName(query);
+    if (byName.length >= 2) return byName;
+    const byTicker = normalizeTicker(query);
+    return !String(query || '').trim().includes(' ') && byTicker.length >= 2 ? byTicker : '';
   }
 
   /**
@@ -162,7 +184,7 @@ function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r 
    * @returns {Promise<{symbol: string, name: string, byTicker: boolean}|null>}
    */
   async function lookup(query) {
-    const key = normalizeName(query);
+    const key = cacheKeyFor(query);
     if (!client || key.length < 2 || key.length > 60) return null;
     const cached = cache.get(key);
     if (cached && cached.expires > now()) return cached.stock;
@@ -171,7 +193,7 @@ function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r 
       const term = ALIASES[key.replace(/ /g, '')] || key;
       const answer = await throttled('symbolSearch', term, {});
       if (answer.error) {
-        remember(key, null, ERROR_CACHE_MS);
+        if (!answer.saturated) remember(key, null, ERROR_CACHE_MS);
         return null;
       }
       let stock = pickStock(query, answer.data.result || []);
@@ -179,7 +201,7 @@ function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r 
         // A bare ticker match only counts for a stock that is actually trading.
         const quote = await throttled('quote', stock.symbol);
         if (quote.error) {
-          remember(key, null, ERROR_CACHE_MS);
+          if (!quote.saturated) remember(key, null, ERROR_CACHE_MS);
           return null;
         }
         if (!(Number(quote.data.c) > 0)) stock = null;
@@ -193,7 +215,9 @@ function createStockHints({ client, now = Date.now, sleep = ms => new Promise(r 
 
   /** The cached answer for a query, without searching (undefined when not cached). */
   function peek(query) {
-    const cached = cache.get(normalizeName(query));
+    const key = cacheKeyFor(query);
+    if (!key) return undefined;
+    const cached = cache.get(key);
     return cached && cached.expires > now() ? cached.stock : undefined;
   }
 

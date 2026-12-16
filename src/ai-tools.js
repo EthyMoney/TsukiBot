@@ -19,17 +19,22 @@
 'use strict';
 
 const { betaTool } = require('@anthropic-ai/sdk/helpers/beta/json-schema');
+const { sanitizeDiscordText } = require('./util/format');
+const { redactSecrets } = require('./error-log');
 
 /** Rounds to a readable number of significant figures, keeping small prices legible. */
 function sig(value, digits = 6) {
-  if (value == null || !Number.isFinite(Number(value))) return null;
+  if (value == null || value === '' || typeof value === 'boolean') return null;
   const n = Number(value);
+  if (!Number.isFinite(n)) return null;
   return n === 0 ? 0 : Number(n.toPrecision(digits));
 }
 
 function pct(value) {
-  if (value == null || !Number.isFinite(Number(value))) return null;
-  return Math.round(Number(value) * 100) / 100;
+  if (value == null || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n * 100) / 100;
 }
 
 function day(value) {
@@ -107,17 +112,23 @@ const RANK_WINDOWS = ['1h', '24h', '7d', '30d'];
  * @returns {Array<object>}
  */
 function rankCoins(coins, { sort_by, window = '24h', limit = 10, top_n = 100 }) {
-  const n = Math.max(1, Math.min(500, Math.round(Number(top_n) || 100)));
-  const count = Math.max(1, Math.min(20, Math.round(Number(limit) || 10)));
+  const rawTop = top_n === undefined || top_n === null ? 100 : Number(top_n);
+  const rawLimit = limit === undefined || limit === null ? 10 : Number(limit);
+  const n = Math.max(1, Math.min(500, Math.round(Number.isFinite(rawTop) ? rawTop : 100)));
+  const count = Math.max(1, Math.min(20, Math.round(Number.isFinite(rawLimit) ? rawLimit : 10)));
   const span = RANK_WINDOWS.includes(window) ? window : '24h';
 
   const pool = (coins || []).filter(coin => coin && coin.market_cap_rank && coin.market_cap_rank <= n);
   let ranked;
   if (sort_by === 'gainers' || sort_by === 'losers') {
     // A thinly traded coin can show any percentage, so movers need some real volume behind them.
-    ranked = pool.filter(coin => changeFor(coin, span) != null && (coin.total_volume || 0) >= 1e6);
-    ranked.sort((a, b) => changeFor(b, span) - changeFor(a, span));
-    if (sort_by === 'losers') ranked.reverse();
+    ranked = pool.filter(coin => Number.isFinite(changeFor(coin, span)) && (coin.total_volume || 0) >= 1e6);
+    ranked.sort((a, b) => {
+      const diff = sort_by === 'losers'
+        ? changeFor(a, span) - changeFor(b, span)
+        : changeFor(b, span) - changeFor(a, span);
+      return diff || (a.market_cap_rank - b.market_cap_rank);
+    });
   }
   else {
     ranked = [...pool].sort((a, b) => a.market_cap_rank - b.market_cap_rank);
@@ -128,7 +139,8 @@ function rankCoins(coins, { sort_by, window = '24h', limit = 10, top_n = 100 }) 
     name: coin.name,
     symbol: (coin.symbol || '').toUpperCase(),
     price_usd: sig(coin.current_price),
-    [`change_${span}_pct`]: pct(changeFor(coin, span))
+    [`change_${span}_pct`]: pct(changeFor(coin, span)),
+    data_as_of: coin.last_updated || null
   }));
 }
 
@@ -148,18 +160,20 @@ async function convertAmount({ amount, from, to }, deps) {
 
   const rates = deps.forexRates() || {};
   const resolveSide = async (code) => {
-    const upper = String(code || '').trim().toUpperCase().replace(/^FIAT:/, '');
+    const trimmed = String(code || '').trim();
+    const isExplicitFiat = /^fiat:/i.test(trimmed);
+    const upper = trimmed.toUpperCase().replace(/^FIAT:/, '');
     if (upper === 'USD') return { kind: 'fiat', code: upper, usd_price: 1 };
     if (!upper) return { error: 'missing currency' };
-    if (upper !== 'BTC' && Number.isFinite(rates[upper]) && rates[upper] > 0) {
+    if (upper !== 'BTC' && Object.hasOwn(rates, upper) && Number.isFinite(rates[upper]) && rates[upper] > 0) {
       return { kind: 'fiat', code: upper, usd_price: 1 / rates[upper] };
     }
-    if (/^fiat:/i.test(code)) return { error: 'Unavailable fiat currency' };
+    if (isExplicitFiat) return { error: 'Unavailable fiat currency' };
     // A coin can be listed but have no usable cached price (de-listed or inactive listings carry
     // a null current_price). Report that instead of computing with NaN.
-    const coin = await deps.resolveCoin(code);
+    const coin = await deps.resolveCoin(trimmed);
     if (coin && deps.isFresh && !deps.isFresh(coin)) return { error: 'Conversion paused until market prices refresh.' };
-    if (!coin || coin.current_price == null) return { error: `no price found for "${code}"` };
+    if (!coin || coin.current_price == null) return { error: `no price found for "${sanitizeDiscordText(trimmed, 40)}"` };
     return { kind: 'coin', code: (coin.symbol || '').toUpperCase(), name: coin.name, usd_price: coin.current_price };
   };
 
@@ -167,13 +181,14 @@ async function convertAmount({ amount, from, to }, deps) {
   if (source.error) return source;
   if (target.error) return target;
 
+  const converted = value * (source.usd_price / target.usd_price);
   if (![source.usd_price, target.usd_price].every(n => Number.isFinite(n) && n > 0) ||
-      !Number.isFinite(value * source.usd_price / target.usd_price)) return { error: 'No valid conversion price available.' };
+      !Number.isFinite(converted)) return { error: 'No valid conversion price available.' };
   return {
     amount: value,
     from: { ...source, usd_price: sig(source.usd_price) },
     to: { ...target, usd_price: sig(target.usd_price) },
-    result: sig(value * source.usd_price / target.usd_price, 8)
+    result: sig(converted, 8)
   };
 }
 
@@ -185,7 +200,8 @@ function safeRun(fn) {
       return JSON.stringify(result == null ? { error: 'no data available' } : result);
     }
     catch (err) {
-      return JSON.stringify({ error: err && err.message ? err.message : String(err) });
+      const msg = redactSecrets(err && err.message ? err.message : String(err));
+      return JSON.stringify({ error: msg.slice(0, 200) });
     }
   };
 }
@@ -224,7 +240,10 @@ function buildMarketTools(deps) {
         if (queries.length === 0) return { error: 'no coins given' };
         return Promise.all(queries.map(async (query) => {
           const coin = await deps.resolveCoin(query);
-          return coin ? coinFacts(coin) : { query, error: 'coin not found' };
+          if (!coin) return { query: sanitizeDiscordText(query, 40), error: 'coin not found' };
+          const facts = coinFacts(coin);
+          if (deps.isFresh && !deps.isFresh(coin)) return { ...facts, stale: true };
+          return facts;
         }));
       })
     }),
@@ -268,7 +287,14 @@ function buildMarketTools(deps) {
         required: ['sort_by'],
         additionalProperties: false
       },
-      run: safeRun(input => rankCoins(deps.marketCoins(), input))
+      run: safeRun(input => {
+        const all = deps.marketCoins() || [];
+        const coins = deps.isFresh ? all.filter(c => deps.isFresh(c)) : all;
+        if (deps.isFresh && all.length > 0 && coins.length === 0) {
+          return { error: 'market cache is currently stale; waiting for refresh' };
+        }
+        return rankCoins(coins, input);
+      })
     }),
 
     betaTool({

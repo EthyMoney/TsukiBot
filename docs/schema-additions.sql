@@ -10,8 +10,9 @@
 -- so you can pre-create the tables if your database user is not allowed to
 -- create tables at runtime.
 --
--- The original tsukibot.profiles table lives in TsukiBotDB_Schema and is still
--- required; it is not repeated here.
+-- The original tsukibot.profiles table lives in docs/base.sql and is still
+-- required; it is not repeated here. Incremental columns and newer tables
+-- (watch_assets, deliveries, tags, ai_usage, alert_requests) live in src/schema.sql.
 -- ---------------------------------------------------------------------------
 
 
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS tsukibot.scheduled_posts (
     job_id           BIGSERIAL PRIMARY KEY,
     guild_id         VARCHAR(45)  NOT NULL,
     channel_id       VARCHAR(45)  NOT NULL,
-    command          VARCHAR(32)  NOT NULL,   -- hmap | fg | movers | trending | pop | cg
+    command          VARCHAR(32)  NOT NULL,   -- hmap | fg | movers | trending | pop | cg | brief
     args             VARCHAR(200),            -- coin list, only used by the 'cg' command
     interval_minutes INTEGER      NOT NULL,
     created_by       VARCHAR(45)  NOT NULL,
@@ -77,8 +78,8 @@ CREATE INDEX IF NOT EXISTS scheduled_posts_guild_idx ON tsukibot.scheduled_posts
 -- lets the "top coins" report be a single grouped scan over a GIN index
 -- instead of reparsing every params blob at query time.
 --
--- Nothing prunes this table automatically; history is the point. Use
--- /usage prune (or a DELETE below) when it outgrows its usefulness.
+-- Optional retention: set usage.retentionDays in keys.api for daily automatic
+-- pruning, or use /usage prune on demand.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS tsukibot.usage_events (
     event_id     BIGSERIAL PRIMARY KEY,
@@ -128,6 +129,6 @@ CREATE TABLE IF NOT EXISTS tsukibot.feature_snapshots (
     portfolio_users   INTEGER NOT NULL DEFAULT 0,
     schedules         INTEGER NOT NULL DEFAULT 0,   -- rows in scheduled_posts
     schedule_guilds   INTEGER NOT NULL DEFAULT 0,
-    watchlists        INTEGER NOT NULL DEFAULT 0,   -- profiles with a non-empty coins list
+    watchlists        INTEGER NOT NULL DEFAULT 0,   -- users with entries in watch_assets
     watchlist_entries INTEGER NOT NULL DEFAULT 0
 );

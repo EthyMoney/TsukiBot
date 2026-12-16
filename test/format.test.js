@@ -4,8 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  abbreviateNumber, capitalizeFirstLetter, chunkString, formatUsd, formatUsdAmount,
-  isAlphaNumeric, numberWithCommas, respectBracketsSpaceSplit, sleep, trimDecimalPlaces, validURL
+  abbreviateNumber, chunkString, formatSmallDecimal, formatUsd, formatUsdAmount,
+  numberWithCommas, respectBracketsSpaceSplit, safeImageUrl, sanitizeDiscordText, sleep, trimDecimalPlaces, validURL
 } = require('../src/util/format');
 
 /* --------------------------------------------
@@ -122,50 +122,61 @@ test('respectBracketsSpaceSplit keeps bracketed groups together', () => {
   assert.deepEqual(respectBracketsSpaceSplit('a [b c] d'), ['a', '[b c]', 'd']);
 });
 
-test('respectBracketsSpaceSplit escapes embedded double quotes', () => {
-  assert.deepEqual(respectBracketsSpaceSplit('say"hi'), ['say\\"hi']);
+test('trimDecimalPlaces handles negative values beyond -10', () => {
+  assert.equal(trimDecimalPlaces(-1234.567), '-1234.57');
+  assert.equal(trimDecimalPlaces(-0.005), -0.005);
 });
 
-test('chunkString keeps chunks within the limit without splitting words', () => {
-  const chunks = chunkString('aaa bbb ccc ddd eee', 7);
-  for (const chunk of chunks) {
-    assert.ok(chunk.length <= 7, `chunk "${chunk}" exceeds the limit`);
-  }
-  assert.equal(chunks.join(' '), 'aaa bbb ccc ddd eee', 'no content may be lost');
+test('abbreviateNumber handles negatives, tiny floats, and non-numeric inputs', () => {
+  assert.equal(abbreviateNumber(1e-7, 2), '0');
+  assert.equal(abbreviateNumber(-1500000, 1), '-1.5m');
+  assert.equal(abbreviateNumber(Infinity, 2), null);
+  assert.equal(abbreviateNumber('', 2), null);
+  assert.equal(abbreviateNumber(true, 2), null);
 });
 
-test('chunkString returns a single chunk when everything fits', () => {
-  assert.deepEqual(chunkString('short text', 100), ['short text']);
+test('formatUsd and formatUsdAmount handle negatives, tiny decimals, and non-finite inputs', () => {
+  assert.equal(formatUsd(-5000), '-$5,000.00');
+  assert.equal(formatUsd(-0.000123), '-$0.00012300');
+  assert.equal(formatUsd(1e-9), '$0.000000001');
+  assert.equal(formatUsd(Infinity), 'n/a');
+  assert.equal(formatUsd(''), 'n/a');
+  assert.equal(formatUsd(false), 'n/a');
+  assert.equal(formatUsdAmount(-1234.5), '-$1,234.50');
+  assert.equal(formatUsdAmount(Infinity), 'n/a');
+  assert.equal(formatSmallDecimal(1e-7, 4), '0.0000001');
 });
 
-test('isAlphaNumeric accepts letters and digits only', () => {
-  assert.equal(isAlphaNumeric('BTC123'), true);
-  assert.equal(isAlphaNumeric('btc-usd'), false);
-  assert.equal(isAlphaNumeric('btc usd'), false);
-  assert.equal(isAlphaNumeric('0x1f98'), true);
+test('respectBracketsSpaceSplit preserves double quotes and handles unclosed brackets', () => {
+  assert.deepEqual(respectBracketsSpaceSplit('say"hi'), ['say"hi']);
+  assert.deepEqual(respectBracketsSpaceSplit('a [unclosed group'), ['a', '[unclosed', 'group']);
 });
 
-test('isAlphaNumeric treats an empty string as valid', () => {
-  // Characterization: callers combine this with a truthiness check, so the empty case never
-  // reaches it in practice. Pinned so the behavior is not changed by accident.
-  assert.equal(isAlphaNumeric(''), true);
+test('chunkString hard-splits oversized tokens without emitting empty leading chunks', () => {
+  const chunks = chunkString('abcdefghij kl', 4);
+  assert.ok(chunks.every(c => c.length > 0 && c.length <= 4));
+  assert.deepEqual(chunks, ['abcd', 'efgh', 'ij', 'kl']);
 });
 
-test('validURL accepts real links with and without a protocol', () => {
+test('safeImageUrl and sanitizeDiscordText reject unsafe URLs and markdown/mentions', () => {
+  assert.equal(safeImageUrl('https://assets.coingecko.com/btc.png'), 'https://assets.coingecko.com/btc.png');
+  assert.equal(safeImageUrl('javascript:alert(1)'), null);
+  assert.equal(safeImageUrl('http://127.0.0.1/x.png'), null);
+  assert.equal(safeImageUrl('missing_large.png'), null);
+  assert.equal(sanitizeDiscordText('[click](https://evil.com) @everyone `hi`\n', 50), 'clickhttps://evil.com everyone hi');
+});
+
+test('validURL accepts real links with and without a protocol and rejects malformed input quickly', () => {
   assert.equal(validURL('https://i.imgur.com/abc.png'), true);
   assert.equal(validURL('imgur.com/abc'), true);
   assert.equal(validURL('http://127.0.0.1:8080/path?q=1#frag'), true);
+  assert.equal(validURL('a'.repeat(50000) + '!'), false);
 });
 
 test('validURL rejects non-links', () => {
   assert.equal(validURL('not a url'), false);
   assert.equal(validURL('mytag'), false);
-});
-
-test('capitalizeFirstLetter uppercases only the first character', () => {
-  assert.equal(capitalizeFirstLetter('bitcoin'), 'Bitcoin');
-  assert.equal(capitalizeFirstLetter('BTC'), 'BTC');
-  assert.equal(capitalizeFirstLetter(''), '');
+  assert.equal(validURL('javascript:alert(1)'), false);
 });
 
 test('sleep resolves after roughly the requested delay', async () => {

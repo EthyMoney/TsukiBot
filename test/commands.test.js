@@ -32,7 +32,17 @@ const OUTER_CASE_PATTERN = /^ {6}case '([a-z0-9-]+)':/gm;
 function getHandledCommandNames() {
   const switchStart = mainSource.indexOf('switch (command) {');
   assert.notEqual(switchStart, -1, 'could not find the command switch in main.js');
-  const switchBody = mainSource.slice(switchStart, mainSource.indexOf('\n  } catch', switchStart));
+  let depth = 0;
+  let end = mainSource.indexOf('{', switchStart);
+  for (; end < mainSource.length; end++) {
+    if (mainSource[end] === '{') depth++;
+    else if (mainSource[end] === '}') {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  assert.equal(depth, 0, 'unbalanced braces in command switch');
+  const switchBody = mainSource.slice(switchStart, end + 1);
 
   const names = new Set();
   for (const match of switchBody.matchAll(OUTER_CASE_PATTERN)) {
@@ -56,12 +66,22 @@ test('every command name and description satisfies Discord constraints', () => {
   }
 });
 
-test('every option name and description satisfies Discord constraints', () => {
+test('every option name, description, option count, and choices satisfy Discord constraints', () => {
   const checkOptions = (options, trail) => {
-    for (const option of options || []) {
+    const list = options || [];
+    assert.ok(list.length <= 25, `${trail} has ${list.length} options (Discord max 25)`);
+    for (const option of list) {
       assert.match(option.name, /^[a-z0-9_-]{1,32}$/, `invalid option name: ${trail}.${option.name}`);
       assert.ok(option.description.length > 0 && option.description.length <= 100,
         `description for ${trail}.${option.name} must be 1-100 chars`);
+      if (Array.isArray(option.choices)) {
+        assert.ok(option.choices.length <= 25, `${trail}.${option.name} has ${option.choices.length} choices (max 25)`);
+        for (const choice of option.choices) {
+          assert.ok(String(choice.name).length >= 1 && String(choice.name).length <= 100,
+            `${trail}.${option.name} choice name out of bounds`);
+          assert.ok(String(choice.value).length <= 100, `${trail}.${option.name} choice value out of bounds`);
+        }
+      }
       checkOptions(option.options, `${trail}.${option.name}`);
     }
   };

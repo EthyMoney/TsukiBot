@@ -37,15 +37,18 @@ const NOISE = [
  */
 function recentLines(text, sinceMs) {
   const out = [];
+  let keep = true;
   for (const raw of String(text || '').replace(ANSI, '').split('\n')) {
     if (!raw.trim()) continue;
     const match = PREFIX.exec(raw);
     if (match) {
       const at = new Date(`${match[1]}T${match[2]}:00`).getTime(); // local time, as PM2 wrote it
-      if (Number.isFinite(at) && at < sinceMs) continue;
+      // PM2 truncates timestamps to the minute, so a line logged in the cutoff minute may be recent.
+      keep = !(Number.isFinite(at) && at + 59999 < sinceMs);
+      if (!keep) continue;
       out.push(raw.slice(match[0].length));
     }
-    else {
+    else if (keep) {
       out.push(raw);
     }
   }
@@ -68,13 +71,15 @@ function shapeOf(line) {
  * @param {{limit?: number}} [options]
  * @returns {Array<{line: string, count: number, frame: string|null}>}
  */
+const STACK_FRAME_RE = /^at\s+(?:async\s+)?(?:\S+\s+\(|file:\/\/|\/|[A-Za-z]:\\|node:|<anonymous>)/;
+
 function collapseLines(lines, { limit = 40 } = {}) {
   const groups = new Map();
   let last = null;
   for (const line of lines) {
     if (NOISE.some(pattern => pattern.test(line))) continue;
     const trimmed = line.trim();
-    if (trimmed.startsWith('at ')) {
+    if (STACK_FRAME_RE.test(trimmed)) {
       if (last && !last.frame) last.frame = trimmed.slice(0, 200);
       continue;
     }
@@ -91,36 +96,44 @@ function collapseLines(lines, { limit = 40 } = {}) {
 }
 
 /**
- * Removes anything that could be a credential: every configured secret verbatim, plus the usual
- * shapes of keys and tokens in case one came from somewhere else.
+ * Removes anything that could be a credential: every configured secret verbatim (and URL-encoded),
+ * plus the usual shapes of keys and tokens in case one came from somewhere else.
  * @param {string} text
- * @param {Array<string>} secrets known secret values (keys.api strings)
+ * @param {Array<string>} secrets known secret values (credential fields from keys.api / env)
  * @returns {string}
  */
 function redactSecrets(text, secrets = []) {
   let out = String(text || '');
-  const known = [...new Set(secrets.filter(s => typeof s === 'string' && s.length >= 8))]
-    .sort((a, b) => b.length - a.length);
+  const expanded = [];
+  for (const s of secrets) {
+    if (typeof s !== 'string' || s.length < 8) continue;
+    expanded.push(s);
+    const encoded = encodeURIComponent(s);
+    if (encoded !== s && encoded.length >= 8) expanded.push(encoded);
+  }
+  const known = [...new Set(expanded)].sort((a, b) => b.length - a.length);
   for (const secret of known) {
     out = out.split(secret).join('[redacted]');
   }
   return out
-    .replace(/(\b(?:api_?key|key|token|access_token|app_id|appid|secret|password)=)[^&\s"']+/gi, '$1[redacted]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]')
+    .replace(/\bsk-ant-[A-Za-z0-9_-]{10,}\b/g, '[redacted-anthropic]')
+    .replace(/(infura\.io\/v3\/)[A-Za-z0-9_-]+/gi, '$1[redacted]')
+    .replace(/(\b(?:api_?key|x-api-key|x-cg-(?:pro|demo)-api-key|x-cmc_pro_api_key|key|token|access_token|app_id|appid|secret|password)\s*[=:]\s*["']?)[^&\s"',}]+/gi, '$1[redacted]')
+    .replace(/(\b(?:Bearer|Bot|Basic|Apikey)\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]')
     .replace(/[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}/g, '[redacted-token]')
     .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[redacted-jwt]')
-    .replace(/postgres(ql)?:\/\/[^\s"']+/gi, 'postgres://[redacted]')
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^@\s"'/]+@[^\s"']+/gi, '$1[redacted]')
     .replace(/\b[0-9a-fA-F]{32,}\b/g, '[redacted-hex]');
 }
 
 /**
- * The whole pipeline: recent lines, collapsed, rendered as prompt text, then redacted.
+ * The whole pipeline: recent lines, redacted BEFORE any truncation, then collapsed and rendered.
  * @param {string} text the log file's tail
  * @param {{sinceMs: number, secrets?: Array<string>, limit?: number}} options
  * @returns {{text: string, distinct: number, total: number}}
  */
 function summarizeLogTail(text, { sinceMs, secrets = [], limit = 40 }) {
-  const lines = recentLines(text, sinceMs);
+  const lines = recentLines(text, sinceMs).map(line => redactSecrets(line, secrets));
   const groups = collapseLines(lines, { limit: Infinity });
   const total = groups.reduce((sum, group) => sum + group.count, 0);
   const rendered = groups.slice(0, limit)

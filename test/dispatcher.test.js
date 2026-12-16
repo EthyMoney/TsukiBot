@@ -15,7 +15,7 @@ test('every registered slash path finishes its response with external services o
   const { EventEmitter } = require('events');
   const tick = (ms) => new Promise((r) => setTimeout(r, ms));
   let main,
-    current = '';
+    current;
   const logs = [];
   let publicSends = 0;
   const user = {
@@ -174,7 +174,7 @@ test('every registered slash path finishes its response with external services o
   // Keep the startup code and cache variables in the same VM as the listener. Inject
   // a ready market snapshot there so no command has to wait for a real cache refresh.
   const seed =
-    ';cgArrayDictParsed=coins;cgArrayDict={BTC:coins[0],ETH:coins[1]};forexRates={USD:1};cacheUpdateRunning=false;cacheUpdatedAt=Date.now();refreshIndex();cluster=null;';
+    ';cgArrayDictParsed=coins;forexRates={USD:1};cacheUpdateRunning=false;cacheUpdatedAt=Date.now();refreshIndex();cluster=null;';
   const ctx = {
     console: {
       warn() {},
@@ -314,6 +314,34 @@ test('every registered slash path finishes its response with external services o
       for (const p of sent) {
         const msg = (typeof p === 'string' ? p : p.content) || '';
         assert.ok(msg.length <= 2000, current);
+        if (p && Array.isArray(p.embeds)) {
+          for (const rawEmbed of p.embeds) {
+            const e = rawEmbed.toJSON ? rawEmbed.toJSON() : rawEmbed;
+            if (e.title) assert.ok(e.title.length <= 256, current + ' embed title > 256');
+            if (e.description) assert.ok(e.description.length <= 4096, current + ' embed description > 4096');
+            let totalLen = (e.title || '').length + (e.description || '').length +
+              (e.footer?.text || '').length + (e.author?.name || '').length;
+            for (const f of e.fields || []) {
+              assert.ok(f.name.length <= 256, current + ' field name > 256');
+              assert.ok(f.value.length <= 1024, current + ' field value > 1024');
+              totalLen += f.name.length + f.value.length;
+            }
+            assert.ok(totalLen <= 6000, current + ' embed total > 6000');
+          }
+        }
+        if (p && Array.isArray(p.components)) {
+          const seenIds = new Set();
+          for (const row of p.components) {
+            const r = row.toJSON ? row.toJSON() : row;
+            for (const comp of r.components || []) {
+              if (comp.custom_id) {
+                assert.ok(Buffer.byteLength(comp.custom_id) <= 100, current + ' custom_id > 100');
+                assert.ok(!seenIds.has(comp.custom_id), current + ' duplicate custom_id: ' + comp.custom_id);
+                seenIds.add(comp.custom_id);
+              }
+            }
+          }
+        }
         if (msg.includes('Unable to complete /')) {
           assert.ok(['cc', 'fg', 'trending', 'mc', 'hmap'].includes(c.name), current + ' ' + events.at(-1)?.error);
           assert.equal(events.at(-1).ok, 'error');

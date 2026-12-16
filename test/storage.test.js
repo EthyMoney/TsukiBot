@@ -45,7 +45,7 @@ test('storage and recovery with migrations applied twice', async (t) => {
     assert.ok(updated.last_run);
     assert.equal(updated.next_due - post.next_due, 180 * 60000);
     assert.equal(log[1].outcome, 'ok');
-    await db.query(`UPDATE tsukibot.scheduled_posts SET next_due=NOW()`);
+    await db.query('UPDATE tsukibot.scheduled_posts SET next_due=NOW()');
     await jobs.enqueuePosts(db);
     await jobs.deliver(
       db,
@@ -70,7 +70,7 @@ test('storage and recovery with migrations applied twice', async (t) => {
     const task = await jobs.claim(db, 'alert');
     assert.equal(task.payload.price, 11);
     assert.equal(await jobs.claim(db, 'alert'), undefined);
-    await db.query(`UPDATE tsukibot.deliveries SET lease_until=NOW()-INTERVAL '1 second' WHERE kind='alert'`);
+    await db.query("UPDATE tsukibot.deliveries SET lease_until=NOW()-INTERVAL '1 second' WHERE kind='alert'");
     await jobs.deliver(
       db,
       'alert',

@@ -3,6 +3,16 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -34,11 +44,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
+          cache: npm
       - run: npm ci --ignore-scripts
-      - run: node --test test/storage.test.js
-        env:
-          TSUKIBOT_TEST_DB: postgres://postgres:ci-only@localhost:5432/tsuki_ci
-      - run: |
+      - name: Initialize schema and runtime role (idempotency check)
+        run: |
+          psql -v ON_ERROR_STOP=1 -f docs/base.sql
+          psql -v ON_ERROR_STOP=1 -c "INSERT INTO tsukibot.profiles VALUES ('{BTC,WBTC,BTC}', 'legacy')"
+          psql -v ON_ERROR_STOP=1 -f docs/schema-additions.sql -f src/schema.sql -f src/schema.sql -f docs/runtime.sql
+          # Re-run runtime.sql without TSUKIBOT_RUNTIME_PASSWORD to verify idempotent re-grants.
+          unset TSUKIBOT_RUNTIME_PASSWORD
           psql -v ON_ERROR_STOP=1 -f docs/runtime.sql
           PGPASSWORD=runtime psql -U tsuki_runtime -v ON_ERROR_STOP=1 -c 'SELECT COUNT(*) FROM tsukibot.deliveries'
         env:
@@ -47,6 +61,11 @@ jobs:
           PGPASSWORD: ci-only
           PGDATABASE: tsuki_ci
           TSUKIBOT_RUNTIME_PASSWORD: runtime
+      - name: Run storage integration tests as tsuki_runtime
+        run: node --test test/storage.test.js
+        env:
+          TSUKIBOT_TEST_DB: postgres://tsuki_runtime:runtime@localhost:5432/tsuki_ci
+          TSUKIBOT_SKIP_DDL: 'true'
   image:
     runs-on: ubuntu-latest
     steps:
@@ -56,4 +75,6 @@ jobs:
           docker run --rm tsuki:test node --check main.js
           docker run --rm -v "$PWD/test/ethereum.test.js:/app/test/ethereum.test.js:ro" tsuki:test node --test test/ethereum.test.js
           docker run --rm tsuki:test node -e "for (const m of ['discord.js','ccxt','./src/jobs','./src/util/ethereum','./deploy-commands','puppeteer-cluster']) require(m); if (!process.getuid()) process.exit(1)"
+          docker run --rm tsuki:test node -e "const c = require('./src/telemetry-charts'); if (!c.isAvailable()) process.exit(1);"
           docker run --rm tsuki:test chromium --version
+          docker run --rm tsuki:test node -e "const p = require('puppeteer'); (async () => { const b = await p.launch({ headless: true, executablePath: process.env.CHROME_PATH }); const page = await b.newPage(); await page.setContent('<h1>ok</h1>'); const buf = await page.screenshot(); await b.close(); if (!buf.length) process.exit(1); })()"

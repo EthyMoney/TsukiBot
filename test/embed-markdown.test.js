@@ -16,7 +16,24 @@ const path = require('node:path');
 
   -------------------------------------------- */
 
-const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+const rootDir = path.join(__dirname, '..');
+
+function collectSourceFiles() {
+  const files = [{ rel: 'main.js', full: path.join(rootDir, 'main.js') }];
+  const walk = (dir, prefix) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = path.posix.join(prefix, entry.name);
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.name.endsWith('.js')) files.push({ rel, full });
+    }
+  };
+  walk(path.join(rootDir, 'src'), 'src');
+  return files;
+}
+
+const sourceFiles = collectSourceFiles().map(f => ({ ...f, text: fs.readFileSync(f.full, 'utf8') }));
+const mainSource = sourceFiles.find(f => f.rel === 'main.js').text;
 
 // Pull out every addFields({...}) / addFields(...) argument region so field values can be inspected
 // separately from descriptions, where headings are legitimate.
@@ -47,11 +64,13 @@ function lineNumberOf(source, index) {
 
 test('no markdown heading is used inside an embed field value', () => {
   const offenders = [];
-  for (const region of getAddFieldsRegions(mainSource)) {
-    // A heading only counts when it starts a line or immediately follows a newline escape,
-    // which is how Discord parses it.
-    if (/(?:`|\\n)\s*#{1,3}\s/.test(region.text)) {
-      offenders.push('main.js:' + lineNumberOf(mainSource, region.index));
+  for (const file of sourceFiles) {
+    for (const region of getAddFieldsRegions(file.text)) {
+      // A heading only counts when it starts a line or immediately follows a newline escape,
+      // which is how Discord parses it.
+      if (/(?:`|\\n)\s*#{1,3}\s/.test(region.text)) {
+        offenders.push(file.rel + ':' + lineNumberOf(file.text, region.index));
+      }
     }
   }
   assert.deepEqual(offenders, [],

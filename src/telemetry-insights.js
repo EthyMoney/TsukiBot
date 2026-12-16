@@ -189,8 +189,9 @@ function utcDateKey(date) {
 function mergeConfig(base, override) {
   const out = { ...base };
   for (const [key, value] of Object.entries(override || {})) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     const nested = value && typeof value === 'object' && !Array.isArray(value) &&
-      base[key] && typeof base[key] === 'object';
+      Object.hasOwn(base, key) && base[key] && typeof base[key] === 'object' && !Array.isArray(base[key]);
     if (nested) out[key] = mergeConfig(base[key], value);
     else if (value !== undefined) out[key] = value;
   }
@@ -379,11 +380,12 @@ function createInsights({
       section('lookup misses', () => optional('getLookupMisses', days, 5), [])
     ]);
 
-    const embed = embeds.usageEmbed('Weekly usage digest', days, timezone);
+    const isWeekly = days === 7;
+    const embed = embeds.usageEmbed(isWeekly ? 'Weekly usage digest' : `${days}-day usage digest`, days, timezone);
 
     // Headline ------------------------------------------------------------
-    const periodLabel = days === 7 ? 'this week' : `in the last ${days} days`;
-    const priorLabel = days === 7 ? ' vs last week' : ' vs the period before';
+    const periodLabel = isWeekly ? 'this week' : `in the last ${days} days`;
+    const priorLabel = isWeekly ? ' vs last week' : ' vs the period before';
     const headline = [
       `**${compact(overview.events)}** events ${periodLabel} ` +
         `(${deltaText(overview.events, overview.prior_events, { suffix: priorLabel })})`,
@@ -409,7 +411,7 @@ function createInsights({
 
     // This week vs last -----------------------------------------------------
     embed.addFields({
-      name: 'This week vs last',
+      name: isWeekly ? 'This week vs last' : `Last ${days} days vs prior ${days}`,
       value: render.codeBlock(render.renderKeyValue([
         ['Events', `${compact(overview.events)} (${deltaText(overview.events, overview.prior_events)})`],
         ['Commands', `${compact(overview.command_events)} (${deltaText(overview.command_events, overview.prior_command_events)})`],
@@ -458,7 +460,7 @@ function createInsights({
         pairs.push(['vs last month here', deltaText(monthToDate, creditMonth.prior_month_same_point)]);
         pairs.push(['Last month total', compact(creditMonth.prior_month_total)]);
       }
-      if (ratelimitedThisWeek > 0) pairs.push(['Rate limited', compact(ratelimitedThisWeek) + ' this week']);
+      if (ratelimitedThisWeek > 0) pairs.push(['Rate limited', compact(ratelimitedThisWeek) + (isWeekly ? ' this week' : ` in ${days}d`)]);
 
       embed.addFields({
         name: flagged ? 'CoinGecko credits ⚠️' : 'CoinGecko credits',
@@ -527,7 +529,11 @@ function createInsights({
     let files = [];
     try {
       if (charts && charts.isAvailable() && Array.isArray(series) && series.length >= 2) {
-        const svg = charts.weekOverWeekChart({ series, title: 'This week vs last week', metricLabel: 'events' });
+        const svg = charts.weekOverWeekChart({
+          series,
+          title: isWeekly ? 'This week vs last week' : `Last ${days}d vs prior ${days}d`,
+          metricLabel: 'events'
+        });
         const png = await charts.renderPng(svg);
         if (png) {
           files = [new AttachmentBuilder(png, { name: DIGEST_IMAGE_NAME })];
@@ -586,14 +592,18 @@ function createInsights({
     hours = clamp(hours, 1, 24 * 7, 24);
     const sinceMs = now().getTime() - hours * 3600e3;
     const [errors, logTail] = await Promise.all([
-      section('errors', () => reports.getErrors(hours / 24, 15), []),
+      section('errors', () => reports.getErrors(hours / 24, 15, { hours }), []),
       section('error log', () => (readErrorLog ? readErrorLog(sinceMs) : null), null)
     ]);
-    const telemetryErrors = errors.reduce((sum, row) => sum + num(row.occurrences), 0);
+    const telemetryErrors = num(errors[0]?.total_occurrences) || errors.reduce((sum, row) => sum + num(row.occurrences), 0);
     const logLines = logTail ? num(logTail.total) : 0;
     if (telemetryErrors === 0 && logLines === 0) return null;
 
-    const embed = embeds.usageEmbed('Daily error summary', Math.max(1, Math.round(hours / 24)), resolved.errorSummary.timezone);
+    const title = hours === 24 ? 'Daily error summary' : `Error summary (${hours}h)`;
+    const embed = embeds.usageEmbed(title, Math.max(1, Math.round(hours / 24)), resolved.errorSummary.timezone);
+    if (hours !== 24) {
+      embed.setFooter({ text: `Last ${hours} hour${hours === 1 ? '' : 's'} · ${resolved.errorSummary.timezone || 'UTC'} · TsukiBot telemetry` });
+    }
     embed.setColor(COLOR_WARNING);
 
     const errorRows = errors.slice(0, 10).map(row => ({ command: row.command, kind: row.error_kind, count: row.occurrences }));
@@ -845,6 +855,7 @@ function createInsights({
    * @returns {Promise<Array<object>>} the alerts that were sent (empty when none or on failure)
    */
   async function runWatchdog() {
+    const prevDropped = lastDropped;
     let alerts;
     try {
       alerts = await checkWatchdog();
@@ -864,8 +875,9 @@ function createInsights({
     }
     catch (err) {
       // Delivery failed, so the conditions have not actually been reported: release the debounce
-      // and let the next run try again.
+      // (and restore the dropped-events baseline) so the next run can deliver them.
       for (const key of conditions) fired.delete(key);
+      if (conditions.includes('dropped-batches')) lastDropped = prevDropped;
       logError('Usage watchdog could not send: ' + (err && err.message ? err.message : err));
       try {
         telemetry.recordSystemEvent('usage-watchdog', { params: { conditions }, outcome: 'error', error: err });

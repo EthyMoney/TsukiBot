@@ -57,7 +57,7 @@ function normalizeState(state = {}) {
     includeSearches: Boolean(state.includeSearches),
     compare: Boolean(state.compare),
     image: Boolean(state.image),
-    name: String(state.name || '').replace(/^\//, '').trim().toLowerCase().split(/\s+/)[0] || ''
+    name: String(state.name || '').replace(/^\//, '').trim().toLowerCase().split(/\s+/)[0].replace(/:/g, '') || ''
   };
 }
 
@@ -169,8 +169,10 @@ function buildWindowRow(report, state) {
   // message, so when the current window is a preset the refresh id gets a
   // harmless extra segment that the parser ignores.
   const duplicate = WINDOW_PRESETS.includes(s.days);
+  const finalRefreshId = duplicate ? refreshId + ':r' : refreshId;
+  if (Buffer.byteLength(finalRefreshId) > CUSTOM_ID_MAX) return null;
   buttons.push(new ButtonBuilder()
-    .setCustomId(duplicate ? refreshId + (REPORTS[report].needsName ? '' : ':r') : refreshId)
+    .setCustomId(finalRefreshId)
     .setLabel('↻ Refresh')
     .setStyle(ButtonStyle.Secondary));
   return new ActionRowBuilder().addComponents(buttons);
@@ -254,27 +256,6 @@ function buildUsageComponents(report, state, { commandNames = [] } = {}) {
 }
 
 /**
- * The confirmation under a prune preview: a red button that names the number
- * of rows it will delete, and a cancel.
- * @param {number} keepDays
- * @param {number} count rows the prune would delete
- * @returns {ActionRowBuilder[]}
- */
-function buildPruneComponents(keepDays, count) {
-  const rows = Math.max(0, Math.round(Number(count) || 0));
-  return [new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`usage-prune:${Math.round(keepDays)}:${rows}`)
-      .setLabel(`Delete ${rows.toLocaleString('en-US')} event${rows === 1 ? '' : 's'}`)
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId('usage-prune-cancel')
-      .setLabel('Cancel')
-      .setStyle(ButtonStyle.Secondary)
-  )];
-}
-
-/**
  * The prune row with both buttons disabled, for after a decision.
  * @param {string} label what the danger button should now read
  * @returns {ActionRowBuilder[]}
@@ -298,6 +279,5 @@ module.exports = {
   buildReportMenuRow,
   buildDrillDownRow,
   buildUsageComponents,
-  buildPruneComponents,
   buildPruneResolvedComponents
 };

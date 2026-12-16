@@ -17,8 +17,8 @@ FROM node:26-bookworm-slim
 #  Puppeteer does NOT download its own browser here: the distro chromium
 #  package is used instead, which is the same arrangement the production box
 #  uses and the reason main.js reads CHROME_PATH. Skipping the download also
-#  keeps ~200MB of duplicate browser out of the image and out of
-#  common/puppeteer-cache (which is a bind mount at runtime anyway).
+#  keeps ~200MB of duplicate browser out of the image and out of the runtime
+#  cache volume.
 # ---------------------------------------------------------------------------
 ENV PUPPETEER_SKIP_DOWNLOAD=1 \
     PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1 \
@@ -67,9 +67,6 @@ RUN apt-get update \
        libxrender1 \
        libxss1 \
        libxtst6 \
-       lsb-release \
-       wget \
-       xdg-utils \
   && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
@@ -111,7 +108,7 @@ RUN npm ci --omit=dev --no-audit --no-fund \
 # common/keys.api is never baked into a layer. Compose supplies it at runtime.
 COPY --chown=tsuki:tsuki . .
 
-# Chart server (127.0.0.1:8080) and prices API (127.0.0.1:3330) bind to
-# loopback on purpose. They are reachable from inside this container only and
-# are deliberately NOT EXPOSEd/published.
+# Chart server (127.0.0.1:8080), prices API (127.0.0.1:3330) and usage dashboard
+# (127.0.0.1:8090) bind to loopback on purpose. They are reachable from inside
+# this container only and are deliberately NOT EXPOSEd/published.
 CMD ["node", "main.js"]

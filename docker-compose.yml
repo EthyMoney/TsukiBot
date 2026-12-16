@@ -11,6 +11,11 @@
 #
 #  For existing volumes apply docs/testing.md before switching the login.
 #  Postgres runs the init scripts only when it finds an empty data directory.
+#  Optional:
+#    - Set APP_UID / APP_GID in .env if your host user differs from 1000:1000.
+#    - Seed coin descriptions once with: docker compose run --rm bot node getCoinMeta.js
+#    - Usage dashboard listens on 127.0.0.1:8090 inside the bot container; reach it
+#      through a trusted TLS reverse proxy or port-forward / ssh tunnel.
 # ---------------------------------------------------------------------------
 services:
   bot:
@@ -46,6 +51,12 @@ services:
       # connection errors until the DB finishes initdb + the schema import.
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8090/livez').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
   postgres:
     image: postgres:16
     restart: unless-stopped

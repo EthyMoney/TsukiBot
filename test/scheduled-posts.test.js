@@ -62,7 +62,6 @@ test('repeated 12-hour schedule runs do not drift over 100 iterations (50 days)'
 
   // User creates schedule at 14:00:25
   let lastRun = null;
-  const creationTime = startMinute + 25000;
 
   // First run fires on next tick at 14:00:45 (or 14:01:00)
   const firstTick = startMinute + 45000;

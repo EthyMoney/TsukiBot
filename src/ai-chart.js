@@ -27,7 +27,10 @@ const EXPLAIN_PREFIX = 'chartai:';
  * @returns {string|null} null when it would exceed Discord's 100 character limit
  */
 function encodeExplainId(intervalCode, baseQuery) {
-  const id = `${EXPLAIN_PREFIX}${intervalCode}:${baseQuery}`;
+  const code = String(intervalCode || '').trim();
+  const query = String(baseQuery || '').trim();
+  if (!code || !query || code.includes(':')) return null;
+  const id = `${EXPLAIN_PREFIX}${code}:${query}`;
   return Buffer.byteLength(id) > 100 ? null : id;
 }
 
@@ -63,7 +66,9 @@ const INTERVALS = {
 };
 
 function intervalInfo(intervalCode) {
-  return INTERVALS[intervalCode] || { timeframe: null, label: String(intervalCode) };
+  return Object.hasOwn(INTERVALS, intervalCode)
+    ? INTERVALS[intervalCode]
+    : { timeframe: null, label: String(intervalCode) };
 }
 
 /** Friendly names for the indicator shortcuts /c accepts. */
@@ -98,7 +103,7 @@ function parseChartQuery(baseQuery) {
   const colon = first.indexOf(':');
   const exchange = colon > 0 ? first.slice(0, colon) : null;
   const pairToken = colon > 0 ? first.slice(colon + 1) : first;
-  const studies = [...new Set(tokens.slice(1).filter(token => STUDY_NAMES[token]).map(token => STUDY_NAMES[token]))];
+  const studies = [...new Set(tokens.slice(1).filter(token => Object.hasOwn(STUDY_NAMES, token)).map(token => STUDY_NAMES[token]))];
   return { pairToken, exchange, studies };
 }
 
@@ -116,7 +121,7 @@ function findMarketSymbol(markets, pairToken) {
   const bySymbol = new Map();
   for (const key of Object.keys(markets || {})) {
     const market = markets[key];
-    if (!market || !market.symbol || market.symbol.includes(':')) continue; // spot only
+    if (!market || !market.symbol || market.active === false || market.symbol.includes(':')) continue; // active spot only
     bySymbol.set(market.symbol.replace('/', '').toLowerCase(), market.symbol);
   }
   for (const candidate of candidates) {
@@ -164,6 +169,7 @@ function rsi(closes, period = 14) {
     gain = (gain * (period - 1) + Math.max(change, 0)) / period;
     loss = (loss * (period - 1) + Math.max(-change, 0)) / period;
   }
+  if (gain === 0 && loss === 0) return 50;
   if (loss === 0) return 100;
   return 100 - 100 / (1 + gain / loss);
 }
@@ -217,7 +223,16 @@ const CANDLES_TO_FETCH = 300;
  * @returns {string|null} null when there are too few candles to say anything useful
  */
 function summarizeCandles(ohlcv, meta) {
-  const rows = (ohlcv || []).filter(row => Array.isArray(row) && row.length >= 6 && Number.isFinite(row[4]));
+  const validRows = (ohlcv || []).filter(row =>
+    Array.isArray(row) &&
+    row.length >= 6 &&
+    row.slice(0, 6).every(Number.isFinite) &&
+    row[1] > 0 && row[4] > 0
+  );
+  // Sort ascending and deduplicate by timestamp in case an exchange returns out-of-order candles.
+  const byTs = new Map();
+  for (const row of validRows) byTs.set(row[0], row);
+  const rows = [...byTs.values()].sort((a, b) => a[0] - b[0]);
   if (rows.length < 30) return null;
 
   const closes = rows.map(row => row[4]);
@@ -232,13 +247,16 @@ function summarizeCandles(ohlcv, meta) {
   const startDate = new Date(visible[0][0]).toISOString().slice(0, 16).replace('T', ' ');
   const endDate = new Date(last[0]).toISOString().slice(0, 16).replace('T', ' ');
   const avgVolume = mean(volumes.slice(-21, -1));
+  const rangeNote = high > low
+    ? `; last close is ${Math.round((close - low) / (high - low) * 100)}% of the way up`
+    : ' (flat range)';
 
   const lines = [
     `Source: ${meta.exchange} ${meta.symbol}, ${meta.timeframeLabel} candles. The chart shows roughly the last ${visible.length} ` +
       `(${startDate} to ${endDate} UTC; the last one may still be forming)`,
     `Last close: ${fmt(close)} (${fmtPct((close / rows[rows.length - 2][4] - 1) * 100)} on the previous candle)`,
     `Change across the visible candles: ${fmtPct((close / visible[0][1] - 1) * 100)}`,
-    `Range across the visible candles: high ${fmt(high)}, low ${fmt(low)}; last close is ${Math.round((close - low) / (high - low || 1) * 100)}% of the way up`,
+    `Range across the visible candles: high ${fmt(high)}, low ${fmt(low)}${rangeNote}`,
     `Last 20 candles: high ${fmt(Math.max(...highs.slice(-20)))}, low ${fmt(Math.min(...lows.slice(-20)))}`,
     `SMA20 ${fmt(sma(closes, 20))}, SMA50 ${fmt(sma(closes, 50))}, SMA200 ${fmt(sma(closes, 200))}`,
     `RSI(14): ${fmt(rsi(closes))}`
@@ -248,7 +266,9 @@ function summarizeCandles(ohlcv, meta) {
   if (m) lines.push(`MACD(12,26,9): line ${fmt(m.line)}, signal ${fmt(m.signal)}, histogram ${fmt(m.histogram)}`);
   const bands = bollinger(closes);
   if (bands) lines.push(`Bollinger(20,2): upper ${fmt(bands.upper)}, middle ${fmt(bands.middle)}, lower ${fmt(bands.lower)}`);
-  if (avgVolume > 0) lines.push(`Last candle volume is ${(last[5] / avgVolume).toFixed(2)}x the previous 20-candle average`);
+  if (avgVolume > 0 && Number.isFinite(last[5])) {
+    lines.push(`Last candle volume is ${(last[5] / avgVolume).toFixed(2)}x the previous 20-candle average`);
+  }
 
   return lines.join('\n');
 }

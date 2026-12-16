@@ -70,9 +70,11 @@ function num(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** Escapes text for an SVG attribute or text node. */
+/** Escapes text for an SVG attribute or text node and strips XML 1.0 illegal control chars. */
 function esc(value) {
   return String(value === null || value === undefined ? '' : value)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
@@ -460,7 +462,7 @@ function creditBurndownChart({ monthDaily, budget, monthToDate, projected, perDa
   for (const day of [1, 5, 10, 15, 20, 25, daysInMonth]) {
     if (day <= daysInMonth) parts.push(text(x(day), bottom + 18, String(day), { size: 11, anchor: 'middle' }));
   }
-  parts.push(text(right + 22, bottom + 18, 'day of month', { size: 10.5 }));
+  parts.push(text(CARD_WIDTH - 24, bottom + 18, 'day of month', { size: 10.5, anchor: 'end' }));
 
   // Even pace and the quota.
   parts.push(line(x(1), y(0), x(daysInMonth), y(quota), { color: COLORS.muted, width: 1.5, dash: '2 4' }));
@@ -485,7 +487,9 @@ function creditBurndownChart({ monthDaily, budget, monthToDate, projected, perDa
     parts.push(text(right + 6, y(projection) + 4, '≈' + fmt(projection) + ' proj.', { size: 11, color: accent, weight: 600 }));
   }
   parts.push(circle(x(today), y(spent), 4.5, { fill: COLORS.primary }));
-  parts.push(text(x(today) - 8, y(spent) - 10, fmt(spent) + ' spent', { size: 11.5, color: COLORS.text, weight: 600, anchor: 'end' }));
+  const spentAnchor = today <= 3 ? 'start' : 'end';
+  const spentX = today <= 3 ? x(today) + 8 : x(today) - 8;
+  parts.push(text(spentX, y(spent) - 10, fmt(spent) + ' spent', { size: 11.5, color: COLORS.text, weight: 600, anchor: spentAnchor }));
 
   // Endpoint bars beneath: where the credits go.
   const endpoints = (byEndpoint || []).slice(0, 5).map(row => ({
@@ -498,7 +502,7 @@ function creditBurndownChart({ monthDaily, budget, monthToDate, projected, perDa
   const endpointMax = Math.max(1, ...endpoints.map(e => e.calls));
   endpoints.forEach((endpoint, i) => {
     parts.push(barRow({
-      x: 24, y: barsTop + i * 30, width: CARD_WIDTH - 48, rowHeight: 30,
+      x: 24, y: barsTop + i * 30, width: CARD_WIDTH - 48 - 130, rowHeight: 30,
       label: endpoint.label, labelWidth: 200, value: endpoint.calls, max: endpointMax,
       valueText: fmt(endpoint.calls) + (endpoint.ratelimited ? ` · ${endpoint.ratelimited} × 429` : '')
     }));
@@ -558,8 +562,12 @@ function activityHeatmapChart({ grid, hourly = [], weekday = [], days, timezone 
 
   // Hour marginal above the grid.
   const hourTotals = new Array(24).fill(0);
-  for (const row of hourly) hourTotals[num(row.hour)] += num(row[metric]);
-  const hourMax = Math.max(1, ...hourTotals);
+  for (const row of hourly || []) {
+    const h = Math.trunc(num(row.hour));
+    if (h >= 0 && h < 24) hourTotals[h] += num(row[metric]);
+  }
+  const hourPeakVal = Math.max(...hourTotals);
+  const hourMax = Math.max(1, hourPeakVal);
   const marginalTop = 66;
   const marginalHeight = 82;
   parts.push(text(gridLeft, marginalTop - 6, `BY HOUR (${metric})`, { size: 10.5, weight: 600 }));
@@ -567,9 +575,9 @@ function activityHeatmapChart({ grid, hourly = [], weekday = [], days, timezone 
     const h = value > 0 ? Math.max(2, value / hourMax * marginalHeight) : 0;
     parts.push(rect(gridLeft + hour * cellWidth + 1, marginalTop + marginalHeight - h, cellWidth - gap, h, { fill: COLORS.primary, radius: 2, opacity: 0.85 }));
   });
-  const peakHour = hourTotals.indexOf(Math.max(...hourTotals));
-  if (hourMax > 1) {
-    parts.push(text(gridLeft + gridWidth, marginalTop - 6, `peak ${String(peakHour).padStart(2, '0')}:00 · ${fmt(hourMax)}`, { size: 10.5, anchor: 'end', color: COLORS.text }));
+  const peakHour = hourTotals.indexOf(hourPeakVal);
+  if (hourPeakVal > 0) {
+    parts.push(text(gridLeft + gridWidth, marginalTop - 6, `peak ${String(peakHour).padStart(2, '0')}:00 · ${fmt(hourPeakVal)}`, { size: 10.5, anchor: 'end', color: COLORS.text }));
   }
 
   // Cells.
@@ -597,7 +605,10 @@ function activityHeatmapChart({ grid, hourly = [], weekday = [], days, timezone 
 
   // Weekday marginal to the right of the grid.
   const weekdayTotals = new Array(7).fill(0);
-  for (const row of weekday) weekdayTotals[num(row.weekday)] += num(row[metric]);
+  for (const row of weekday || []) {
+    const dow = Math.trunc(num(row.weekday));
+    if (dow >= 0 && dow < 7) weekdayTotals[dow] += num(row[metric]);
+  }
   const weekdayMax = Math.max(1, ...weekdayTotals);
   const marginalLeft = gridLeft + gridWidth + 24;
   const marginalWidth = CARD_WIDTH - marginalLeft - 64;
@@ -928,10 +939,30 @@ function funnelChart({ funnel, days }) {
  * @param {string} [data.metricLabel]
  * @returns {string} svg
  */
+function addUtcDays(key, delta) {
+  const [year, month, day] = key.split('-').map(Number);
+  const dt = new Date(Date.UTC(year, month - 1, day + delta));
+  return dt.getUTCFullYear() + '-' + String(dt.getUTCMonth() + 1).padStart(2, '0') + '-' + String(dt.getUTCDate()).padStart(2, '0');
+}
+
 function weekOverWeekChart({ series, title = 'This week vs last week', metricLabel = 'events' }) {
   const rows = (series || []).map(row => ({ key: dayKey(row.day), value: num(row.events) })).filter(row => row.key);
-  const current = rows.slice(-7);
-  const prior = rows.slice(Math.max(0, rows.length - 14), Math.max(0, rows.length - 7));
+  let current = [];
+  let prior = [];
+  if (rows.length > 0) {
+    const byKey = new Map();
+    let endKey = rows[0].key;
+    for (const row of rows) {
+      byKey.set(row.key, (byKey.get(row.key) || 0) + row.value);
+      if (row.key > endKey) endKey = row.key;
+    }
+    for (let i = 6; i >= 0; i--) {
+      const curKey = addUtcDays(endKey, -i);
+      const priKey = addUtcDays(endKey, -i - 7);
+      current.push({ key: curKey, value: byKey.get(curKey) || 0 });
+      prior.push({ key: priKey, value: byKey.get(priKey) || 0 });
+    }
+  }
   const left = 62;
   const right = CARD_WIDTH - 30;
   const top = 76;
@@ -946,11 +977,8 @@ function weekOverWeekChart({ series, title = 'This week vs last week', metricLab
     const label = current[i] ? WEEKDAYS_MON_FIRST[(weekdayOf(current[i].key) + 6) % 7] + ' ' + dayLabel(current[i].key) : `day ${i + 1}`;
     parts.push(text(x(i), bottom + 18, label, { size: 11, anchor: 'middle' }));
   }
-  // Align prior week by position (day 1..7), padding a short prior week on the left.
-  const priorOffset = 7 - prior.length;
-  const priorPoints = prior.map((row, i) => [x(i + priorOffset), y(row.value)]);
-  const currentOffset = 7 - current.length;
-  const currentPoints = current.map((row, i) => [x(i + currentOffset), y(row.value)]);
+  const priorPoints = prior.map((row, i) => [x(i), y(row.value)]);
+  const currentPoints = current.map((row, i) => [x(i), y(row.value)]);
   parts.push(polyline(priorPoints, { color: COLORS.muted, width: 2, dash: '5 4' }));
   parts.push(area(currentPoints, bottom, { color: COLORS.primary }));
   parts.push(polyline(currentPoints, { color: COLORS.primary, width: 2.5 }));
@@ -961,10 +989,16 @@ function weekOverWeekChart({ series, title = 'This week vs last week', metricLab
   const currentTotal = current.reduce((sum, row) => sum + row.value, 0);
   const priorTotal = prior.reduce((sum, row) => sum + row.value, 0);
   const pct = pctChange(currentTotal, priorTotal);
+  const roundedPct = pct === null ? null : Math.round(pct);
+  const pctLabel = roundedPct === null
+    ? 'no prior week'
+    : roundedPct === 0
+      ? '= 0% vs last week'
+      : `${roundedPct > 0 ? '▲ +' : '▼ '}${Math.abs(roundedPct)}% vs last week`;
   return card({
     title,
-    subtitle: `${fmt(currentTotal)} ${metricLabel} · ${pct === null ? 'no prior week' : (pct >= 0 ? '▲ +' : '▼ ') + Math.round(pct) + '% vs last week'}`,
-    subtitleColor: pct === null ? COLORS.muted : (pct >= 0 ? COLORS.green : COLORS.red),
+    subtitle: `${fmt(currentTotal)} ${metricLabel} · ${pctLabel}`,
+    subtitleColor: roundedPct === null || roundedPct === 0 ? COLORS.muted : (roundedPct > 0 ? COLORS.green : COLORS.red),
     legend: [{ label: 'this week', color: COLORS.primary }, { label: 'last week', color: COLORS.muted, dash: true }],
     footer: `Last week totalled ${fmt(priorTotal)} ${metricLabel}`,
     body: parts.join('')
@@ -1063,7 +1097,7 @@ function featuresChart({ inventory, activity = null, delta = null, days }) {
       (num(a.posts_failed) ? ` (${fmt(a.posts_failed)} failed attempts)` : '') +
       ` · ${fmt(a.watchlist_uses)} watchlist uses`
     : 'Standing state right now';
-  return card({ title: 'What users have set up', subtitle, body: parts.join(''), footer });
+  return card({ title: 'What users have set up', subtitle: clip(subtitle, 96), body: parts.join(''), footer: clip(footer, 130) });
 }
 
 /* --------------------------------------------------------------------------

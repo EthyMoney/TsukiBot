@@ -457,7 +457,7 @@ test('/api/usage/features is behind auth, clamps limit to 1..50 (default 10) and
   assert.equal((await request(`${base}/api/usage/features`, headers)).status, 200);
   assert.deepEqual(reports.callsTo('getFeatureInventory').map((c) => c.args), [[50], [1], [10], [10]]);
   assert.deepEqual(reports.callsTo('getFeatureActivity').map((c) => c.args), [[14], [3650], [1], [30]]);
-  assert.deepEqual(reports.callsTo('getFeatureSnapshots').map((c) => c.args), [[14], [3650], [1], [30]]);
+  assert.deepEqual(reports.callsTo('getFeatureSnapshots').map((c) => c.args), [[14, 'UTC'], [3650, 'UTC'], [1, 'UTC'], [30, 'UTC']]);
 }));
 
 /* --------------------------------------------------------------------------

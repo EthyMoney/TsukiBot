@@ -66,7 +66,7 @@ const process = require('node:process');
 const crypto = require('node:crypto');
 
 // Dev mode to disable unnecessary operations for testing
-const devMode = (process.argv[2] === '-d') ? true : false;
+const devMode = process.argv.includes('-d');
 
 // File read for JSON and PostgreSQL
 const fs = require('fs');
@@ -110,11 +110,13 @@ const path = require('path');
 const express = require('express');
 const app = express();
 const dir = path.join(process.cwd(), 'public');
+let chartServerInstance = null;
 chartServer();
 
 // Express server for coin prices API
 const apiApp = express();
 const apiAppPort = 3330;
+let apiServerInstance = null;
 
 
 // Puppeteer for interacting with the headless server and manipulating charts
@@ -125,7 +127,6 @@ chartsProcessingCluster();
 // CMC/CG Cache
 let cmcArrayDict = {};
 let cgArrayDictParsed = [];
-let cgArrayDict = {};
 let fails = 0;
 let auto = true;
 let selectedKey = 0;
@@ -297,6 +298,7 @@ const featureHealth = createFeatureHealth({
     }
     return sendUsageReport(payload);
   },
+  getSecrets: () => secretValues(),
   log: (msg) => console.log(pc.green(msg)),
   logError: (msg) => console.error(pc.red(msg))
 });
@@ -305,8 +307,11 @@ const PORTFOLIO_CARD_FEATURE = 'portfolio card';
 
 // The dashboard app is created up front (cheap: an Express app and a token map) and only listens
 // once the client is ready, so a port clash cannot take the bot down before it has logged in.
+const dashboardSecure = usageConfig.dashboard.publicUrl.startsWith('https://');
+const dashboardTrustedProxy = process.env.TSUKIBOT_DASHBOARD_PROXY === 'true' && dashboardSecure;
 const usageDashboard = createDashboard({
-  secure: usageConfig.dashboard.publicUrl.startsWith('https://'),
+  secure: dashboardSecure,
+  trustProxy: process.env.TSUKIBOT_DASHBOARD_TRUST_PROXY || (dashboardTrustedProxy ? true : (dashboardSecure ? 'loopback' : false)),
   readiness: () => dbReady && client.isReady() && Date.now() - cacheUpdatedAt <= maxQuoteAge,
   reports: telemetryReports,
   telemetry,
@@ -407,7 +412,7 @@ const reloaderCG = require('./getCoinsCG');
 // Shared formatting and string helpers. First extracted module of the main.js split: these are
 // pure functions with no dependency on the caches, Discord, or any API client.
 const {
-  abbreviateNumber, chunkString, formatUsd, formatUsdAmount, numberWithCommas, sleep, trimDecimalPlaces
+  abbreviateNumber, chunkString, formatUsd, formatUsdAmount, numberWithCommas, safeImageUrl, sanitizeDiscordText, sleep, trimDecimalPlaces
 } = require('./src/util/format');
 
 // ENS lookups, hex quantities and address checks, in place of web3.js (archived upstream).
@@ -446,7 +451,7 @@ if (!devMode) {
 
   schedule.scheduleJob('*/10 * * * *', scheduledTask('getCMCData', getCMCData));           // fetch every 10 min
   schedule.scheduleJob('*/30 * * * *', scheduledTask('getCGData', () => getCGData('background'))); // fetch every 30 min
-  schedule.scheduleJob('0 12 * * *', scheduledTask('updateCoins', updateCoins));           // update at 12 am and pm every day
+  schedule.scheduleJob('0 0,12 * * *', scheduledTask('updateCoins', updateCoins));         // update at 12 am and pm every day
   schedule.scheduleJob('*/30 * * * *', scheduledTask('getCoin360Heatmap', getCoin360Heatmap)); // fetch every 30 min
   schedule.scheduleJob('0 */6 * * *', scheduledTask('updateExchangeRates', updateExchangeRates)); // update every 6 hours
   schedule.scheduleJob('* * * * *', scheduledTask('checkPriceAlerts', checkPriceAlerts));  // price alerts every minute
@@ -529,11 +534,11 @@ function refreshIndex() {
 
 function ambiguity(matches) {
   return 'Several assets share that name. Pick a suggestion or use ' +
-    matches.slice(0, 5).map(c => `**${c.name}** (id:${c.id})`).join(', ') + '.';
+    matches.slice(0, 5).map(c => `**${sanitizeDiscordText(c.name, 60)}** (id:${c.id})`).join(', ') + '.';
 }
 
 function assetLabel(coin) {
-  return coin.symbol.toUpperCase() + ' · ' + coin.name + ' (id:' + coin.id + ')';
+  return sanitizeDiscordText(coin.symbol.toUpperCase(), 20) + ' · ' + sanitizeDiscordText(coin.name, 80) + ' (id:' + coin.id + ')';
 }
 
 //------------------------------------------
@@ -656,11 +661,12 @@ async function getCoinDescription(input, channel) {
   // A brand new coin can be in the tickers cache but missing from the metadata cache.
   const meta = metadata.data.find(entry => entry.slug === coin.id);
   const text = meta?.description || 'Description unavailable. See https://www.coingecko.com/en/coins/' + encodeURIComponent(coin.id);
+  const thumb = safeImageUrl(coin.image);
   // check against discord's embed description size limit and cleanly split if necessary
   for (const page of chunkString(text, 3900)) {
     const embed = new EmbedBuilder().setTitle(assetLabel(coin).slice(0, 256))
       .setDescription(page).setColor('#1b51be').setFooter({ text: 'CoinGecko' });
-    if (coin.image) embed.setThumbnail(coin.image);
+    if (thumb) embed.setThumbnail(thumb);
     await channel.send({ embeds: [embed] });
   }
 }
@@ -738,7 +744,7 @@ async function getFundingRates(coin, channel, interaction) {
     // the interval as a string like "8h" when the venue provides it.
     // Only annualize when the exchange supplies the funding period.
     const hours = Number(/^(\d+)h$/.exec(result.interval || '')?.[1]);
-    const period = hours ? ` every ${hours}h\n(${(ratePercent * 24 / hours * 365).toFixed(1)}%/yr)` : ' · interval unknown';
+    const period = hours > 0 ? ` every ${hours}h\n(${(ratePercent * 24 / hours * 365).toFixed(1)}%/yr)` : ' · interval unknown';
 
     const nextFunding = [result.fundingTimestamp, result.nextFundingTimestamp].find(ts => ts > Date.now());
     const nextLine = nextFunding
@@ -751,15 +757,18 @@ async function getFundingRates(coin, channel, interaction) {
     };
   });
 
-  const hourly = results.map(r => r.fundingRate / Number(/^(\d+)h$/.exec(r.interval || '')?.[1])).filter(Number.isFinite);
-  const averageRate = hourly.reduce((sum, n) => sum + n, 0) / hourly.length;
+  const hourly = results.map(r => {
+    const h = Number(/^(\d+)h$/.exec(r.interval || '')?.[1]);
+    return h > 0 ? r.fundingRate / h : NaN;
+  }).filter(Number.isFinite);
+  const averageRate = hourly.length ? hourly.reduce((sum, n) => sum + n, 0) / hourly.length : NaN;
 
   const embed = new EmbedBuilder()
     .setAuthor({ name: `${base} Perpetual Swap Funding Rates` })
     .setDescription(!hourly.length ? 'No comparable funding intervals available.' : !averageRate ? 'No net direction across known intervals.' : averageRate > 0
       ? 'Hourly average is positive. Longs pay shorts.' : 'Hourly average is negative. Shorts pay longs.')
     .addFields(fields)
-    .setColor(averageRate >= 0 ? '#2ee08a' : '#ff5a76')
+    .setColor(!hourly.length ? '#9d8dff' : averageRate >= 0 ? '#2ee08a' : '#ff5a76')
     .setFooter({ text: 'Funding rates via ccxt' })
     .setTimestamp();
 
@@ -865,8 +874,10 @@ async function getEtherBalance(author, address, channel, action = 'b') {
     if (!wallet) {
       // A name can have a registry owner and no ETH record. Only use the owner to
       // tell those cases apart. It may be a registrar, not the user's wallet.
-      const owner = await getEnsOwner(ethereumRpcUrl, address);
-      return channel.send(/^0x0{40}$/.test(owner) ? 'No registration found.' : 'No ETH address record is set.');
+      let owner;
+      try { owner = await getEnsOwner(ethereumRpcUrl, address); }
+      catch { return channel.fail('Unable to resolve the ENS name right now.'); }
+      return channel.send(typeof owner === 'string' && /^0x0{40}$/.test(owner) ? 'No registration found.' : 'No ETH address record is set.');
     }
     address = wallet;
   }
@@ -955,16 +966,28 @@ function getBiggestMovers(channel) {
 async function getMarketCap(input, interaction) {
   if (!input) {
     const { data } = await cgGlobal();
-    return interaction.editReply(`Global market cap **${market.money(data.total_market_cap.usd)}** · BTC ${data.market_cap_percentage.btc.toFixed(2)}% · ETH ${data.market_cap_percentage.eth.toFixed(2)}%`);
+    const totalUsd = data?.total_market_cap?.usd;
+    const btcDom = data?.market_cap_percentage?.btc;
+    const ethDom = data?.market_cap_percentage?.eth;
+    if (!Number.isFinite(totalUsd)) throw new Error('Global market cap unavailable');
+    const btcText = Number.isFinite(btcDom) ? btcDom.toFixed(2) + '%' : 'n/a';
+    const ethText = Number.isFinite(ethDom) ? ethDom.toFixed(2) + '%' : 'n/a';
+    return interaction.editReply(`Global market cap **${market.money(totalUsd)}** · BTC ${btcText} · ETH ${ethText}`);
   }
   // Get market cap data for a specific coin from CG.
   const coin = await resolveCoin(input);
   if (!coin) return interaction.editReply(await coinNotFoundMessage(input, { interaction, command: 'mc' }));
+  const fmtSupply = v => Number.isFinite(v) ? numberWithCommas(Math.round(v)) : null;
+  const btcPrice = convertToBTCPrice(coin.current_price);
+  const ethPrice = convertToETHPrice(coin.current_price);
   const fields = [
     ['Market cap', market.money(coin.market_cap)], ['Volume', market.money(coin.total_volume)],
     ['Rank', coin.market_cap_rank], ['Price', market.money(coin.current_price)],
-    ['BTC', convertToBTCPrice(coin.current_price)], ['ETH', convertToETHPrice(coin.current_price)],
-    ['Circulating supply', coin.circulating_supply], ['Total supply', coin.total_supply], ['Max supply', coin.max_supply],
+    ['BTC', btcPrice != null ? String(Number(btcPrice.toPrecision(6))) : null],
+    ['ETH', ethPrice != null ? String(Number(ethPrice.toPrecision(6))) : null],
+    ['Circulating supply', fmtSupply(coin.circulating_supply)],
+    ['Total supply', fmtSupply(coin.total_supply)],
+    ['Max supply', fmtSupply(coin.max_supply)],
     ...['1h','24h','7d','30d','1y'].map(period => {
       const change = coin['price_change_percentage_' + period + '_in_currency'];
       return [period, Number.isFinite(change) ? change.toFixed(2) + '%' : null];
@@ -974,7 +997,8 @@ async function getMarketCap(input, interaction) {
     .setDescription(quoteAge(coin)).addFields(fields.map(([name, value]) => ({
       name, value: value == null || Number.isNaN(value) ? 'n/a' : String(value), inline: true
     })));
-  if (coin.image) embed.setThumbnail(coin.image);
+  const thumb = safeImageUrl(coin.image);
+  if (thumb) embed.setThumbnail(thumb);
   return interaction.editReply({ embeds: [embed] });
 }
 
@@ -1065,7 +1089,7 @@ async function resolveCoinsByIds(coinIds) {
       for (const coin of res.data) {
         coin.fetchedAt = Date.now();
         found.set(coin.id, coin);
-        liveCoinCache.set(coin.id, { at: Date.now(), coin });
+        cacheSet(liveCoinCache, coin.id, { at: Date.now(), coin }, 500);
       }
     }
     catch (err) {
@@ -1116,8 +1140,9 @@ async function getAllTimeHigh(coinInput, channel, interaction) {
   // Distance back to the all-time high, expressed as the multiple the price would have to do.
   const multipleToAth = (coin.current_price && coin.ath) ? (coin.ath / coin.current_price) : null;
 
+  const icon = safeImageUrl(coin.image);
   const embed = new EmbedBuilder()
-    .setAuthor({ name: `${coin.name} (${coin.symbol.toUpperCase()})`, iconURL: coin.image || null })
+    .setAuthor({ name: `${coin.name} (${coin.symbol.toUpperCase()})`, ...(icon ? { iconURL: icon } : {}) })
     .addFields(
       { name: 'Current price', value: formatUsd(coin.current_price), inline: true },
       { name: 'All-time high', value: `${formatUsd(coin.ath)}\n${athDate}`, inline: true },
@@ -1176,6 +1201,7 @@ async function compareCoins(coin1Input, coin2Input, channel, interaction) {
     `Rank: \`${coin.market_cap_rank ? '#' + coin.market_cap_rank : 'unranked'}\`\n` +
     `24h: \`${coin.price_change_percentage_24h == null ? 'n/a' : coin.price_change_percentage_24h.toFixed(2) + '%'}\``;
 
+  const thumb = safeImageUrl(coinA.image);
   const embed = new EmbedBuilder()
     .setTitle(`${coinA.symbol.toUpperCase()} vs ${coinB.symbol.toUpperCase()}`)
     .setDescription(projection + '\n' + coinA.name + ' · ' + quoteAge(coinA) + '\n' + coinB.name + ' · ' + quoteAge(coinB))
@@ -1183,9 +1209,9 @@ async function compareCoins(coin1Input, coin2Input, channel, interaction) {
       { name: `${coinA.name}`, value: statLine(coinA), inline: true },
       { name: `${coinB.name}`, value: statLine(coinB), inline: true }
     )
-    .setThumbnail(coinA.image || null)
     .setColor('#9d8dff')
     .setFooter({ text: 'Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' });
+  if (thumb) embed.setThumbnail(thumb);
 
   await reply({ embeds: [embed] });
 }
@@ -1210,36 +1236,37 @@ async function getTrendingData() {
 }
 
 async function getTrendingCoins(channel, interaction) {
-    const reply = payload => interaction ? interaction.editReply(payload) : channel.send(payload);
-    const data = await getTrendingData();
-    if (!data) throw new Error('Trending data unavailable');
-    const trending = (data.coins || []).slice(0, 10);
-    if (trending.length === 0) {
-      throw new Error('Empty trending data');
-    }
+  const reply = payload => interaction ? interaction.editReply(payload) : channel.send(payload);
+  const data = await getTrendingData();
+  if (!data) throw new Error('Trending data unavailable');
+  const trending = (data.coins || []).slice(0, 10);
+  if (trending.length === 0) {
+    throw new Error('Empty trending data');
+  }
 
-    let description = '';
-    trending.forEach((entry, index) => {
-      const item = entry.item || {};
-      const cached = findCachedCoinById(item.id);
-      const price = cached ? market.money(cached.current_price) + ' · ' + quoteAge(cached) : 'n/a';
-      const change = cached && cached.price_change_percentage_24h != null
-        ? `${cached.price_change_percentage_24h >= 0 ? '🟢 +' : '🔴 '}${cached.price_change_percentage_24h.toFixed(2)}%`
-        : '';
-      const rank = item.market_cap_rank ? `#${item.market_cap_rank}` : 'unranked';
-      description += `**${index + 1}.** **${(item.symbol || '?').toUpperCase()}** — ${item.name || 'Unknown'} (${rank})\n` +
-        `\u2003${price} ${change}\n`;
-    });
+  let description = '';
+  trending.forEach((entry, index) => {
+    const item = entry.item || {};
+    const cached = findCachedCoinById(item.id);
+    const price = cached ? market.money(cached.current_price) + ' · ' + quoteAge(cached) : 'n/a';
+    const change = cached && cached.price_change_percentage_24h != null
+      ? `${cached.price_change_percentage_24h >= 0 ? '🟢 +' : '🔴 '}${cached.price_change_percentage_24h.toFixed(2)}%`
+      : '';
+    const rank = item.market_cap_rank ? `#${item.market_cap_rank}` : 'unranked';
+    description += `**${index + 1}.** **${(item.symbol || '?').toUpperCase()}** — ${item.name || 'Unknown'} (${rank})\n` +
+      `\u2003${price} ${change}\n`;
+  });
 
-    const embed = new EmbedBuilder()
-      .setTitle('Trending on CoinGecko')
-      .setDescription(description)
-      .setThumbnail(trending[0]?.item?.large || null)
-      .setColor('#9d8dff')
-      .setFooter({ text: 'Most searched in the last 24h · Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' })
-      .setTimestamp();
+  const trendingThumb = safeImageUrl(trending[0]?.item?.large);
+  const embed = new EmbedBuilder()
+    .setTitle('Trending on CoinGecko')
+    .setDescription(description)
+    .setColor('#9d8dff')
+    .setFooter({ text: 'Most searched in the last 24h · Powered by CoinGecko', iconURL: 'https://i.imgur.com/EnWbbrN.png' })
+    .setTimestamp();
+  if (trendingThumb) embed.setThumbnail(trendingThumb);
 
-    await reply({ embeds: [embed] });
+  await reply({ embeds: [embed] });
 }
 
 
@@ -1309,8 +1336,9 @@ async function addPriceAlert(interaction, coinInput, targetPrice) {
   if (!inserted) return interaction.editReply('Alert limit reached. Remove an alert first.');
 
   const movePercent = ((targetPrice - coin.current_price) / coin.current_price) * 100;
+  const alertIcon = safeImageUrl(coin.image);
   const embed = new EmbedBuilder()
-    .setAuthor({ name: `Alert set for ${coin.name} (${coin.symbol.toUpperCase()})`, ...(coin.image ? { iconURL: coin.image } : {}) })
+    .setAuthor({ name: `Alert set for ${coin.name} (${coin.symbol.toUpperCase()})`, ...(alertIcon ? { iconURL: alertIcon } : {}) })
     .setDescription(
       `I'll DM you when **${coin.symbol.toUpperCase()}** goes **${direction}** ${market.money(targetPrice)}.\n\n` +
       `Currently ${formatUsd(coin.current_price)} — that's a **${movePercent >= 0 ? '+' : ''}${movePercent.toFixed(2)}%** move away.`
@@ -1343,7 +1371,8 @@ async function listPriceAlerts(interaction) {
     // Priced by coin_id, not symbol: duplicate tickers would otherwise show the wrong coin's price.
     const cached = pricedById.get(row.coin_id);
     const current = market.fresh(cached,cacheUpdatedAt,maxQuoteAge) ? market.money(cached.current_price) + ' · ' + quoteAge(cached) : 'pricing paused until fresh quotes arrive';
-    const status = (row.snooze_until > new Date() ? ' · snoozed until ' + relativeTime(+row.snooze_until) : '')
+    const snoozeMs = row.snooze_until ? new Date(row.snooze_until).getTime() : 0;
+    const status = (snoozeMs > Date.now() ? ' · snoozed until ' + relativeTime(snoozeMs) : '')
       + (row.fast && fastAlertsEnabled ? ' · faster checks when available' : '');
     lines.push(`#${row.alert_id} **${row.coin_name}** ${row.direction} ${market.money(Number(row.target_price))} — ${current}${status}${row.recurring ? ' · recurring' : ''}\n`);
   }
@@ -1452,7 +1481,8 @@ async function runPriceAlertScan() {
         const data = await res.json();
         for (const id of chunk) {
           const quote = data[id];
-          const observed = quote?.last_updated_at * 1000;
+          const observed = Number.isFinite(quote?.last_updated_at) && quote.last_updated_at > 0
+            ? quote.last_updated_at * 1000 : Date.now();
           if (market.fresh({ current_price: quote?.usd }, observed, maxQuoteAge)
               && observed > (prices[id]?.observed || 0)) prices[id] = { usd: quote.usd, observed };
         }
@@ -1481,7 +1511,14 @@ async function deliverAlert(task) {
   const message = await user.send({ embeds: [embed], nonce: String(task.delivery_id), enforceNonce: true });
   if (aiSettings.alertContext === true) {
     void alertContextFor({ coin_id: data.coin, coin_name: data.name, symbol: data.symbol }, data.price)
-      .then(context => context && message.edit({ embeds: [embed.addFields({ name: 'AI market context', value: context.text.slice(0, 1000) })] }))
+      .then(context => {
+        const text = context?.text?.trim();
+        if (!text) return;
+        const fields = [{ name: 'AI market context', value: text.slice(0, 1000) }];
+        const src = sourcesField(context.sources?.slice(0, 1));
+        if (src) fields.push(src);
+        return message.edit({ embeds: [embed.addFields(fields)] });
+      })
       .catch(() => {});
   }
 }
@@ -1506,7 +1543,7 @@ async function alertTools(interaction, sub) {
   }
   const { rows } = await dbPool.query(`SELECT * FROM tsukibot.deliveries WHERE user_id=$1 AND kind='alert'
     ORDER BY delivery_id DESC LIMIT 10`,[user.id]);
-  return interaction.editReply(rows.map(r => `#${r.delivery_id} · ${r.payload.symbol} ${r.payload.direction} ${market.money(r.payload.target)} · ${market.money(r.payload.price)} · ${r.state} · ${relativeTime(+r.due)}`).join('\n') || 'No deliveries yet.');
+  return interaction.editReply(rows.map(r => `#${r.delivery_id} · ${r.payload.symbol} ${r.payload.direction} ${market.money(r.payload.target)} · ${market.money(r.payload.price)} · ${r.state} · ${relativeTime(new Date(r.due).getTime())}`).join('\n') || 'No deliveries yet.');
 }
 
 
@@ -1547,6 +1584,9 @@ async function setHolding(interaction, coinInput, amount) {
   const coin = await resolveCoin(coinInput);
   if (!coin) return interaction.editReply(await coinNotFoundMessage(coinInput, { interaction, command: 'portfolio' }));
   const cost = interaction.options.getNumber('cost');
+  if (cost != null && (!Number.isFinite(cost) || cost < 0)) {
+    return interaction.editReply('Cost basis must be zero or greater.');
+  }
   // Count and write under the same per-user lock. Updating a holding at the limit is
   // fine, and leaving out the cost should preserve the basis the user already entered.
   const stored = await jobs.transaction(dbPool, 'holdings:' + user, async db => {
@@ -1558,7 +1598,8 @@ async function setHolding(interaction, coinInput, amount) {
     [user,coin.id,coin.symbol.toUpperCase(),coin.name,amount,cost]);
     return true;
   });
-  return interaction.editReply(stored ? `Set ${amount} ${assetLabel(coin)} · ${market.money(coin.current_price * amount)} · ${quoteAge(coin)}` : 'Holding limit reached. Use /portfolio remove.');
+  const totalWorth = market.validPrice(coin.current_price) ? market.money(coin.current_price * amount) : 'value unavailable';
+  return interaction.editReply(stored ? `Set ${amount} ${assetLabel(coin)} · ${totalWorth} · ${quoteAge(coin)}` : 'Holding limit reached. Use /portfolio remove.');
 }
 
 // Renders the portfolio chart page to a PNG buffer via the existing puppeteer cluster.
@@ -1792,8 +1833,8 @@ async function showPortfolio(interaction) {
   }
 
   // Largest holding's icon, as a small visual anchor.
-  const largest = priced.find(h => h.image);
-  if (largest) embed.setThumbnail(largest.image);
+  const largest = priced.find(h => safeImageUrl(h.image));
+  if (largest) embed.setThumbnail(safeImageUrl(largest.image));
 
   const reply = { embeds: [embed] };
   if (chart) {
@@ -1905,6 +1946,10 @@ function getAnthropicClient() {
 async function aiCommandReady(interaction, { needsMarketData = true } = {}) {
   if (!getAnthropicClient()) {
     await interaction.reply({ content: 'Sorry, AI features are not configured on this bot. The bot administrator needs to add an Anthropic API key.', flags: MessageFlags.Ephemeral });
+    return false;
+  }
+  if (!dbReady) {
+    await interaction.reply({ content: 'Storage is not ready yet. Retry shortly.', flags: MessageFlags.Ephemeral });
     return false;
   }
   if (needsMarketData && cacheUpdateRunning) {
@@ -2122,6 +2167,11 @@ async function getMarketBrief(interaction) {
     return;
   }
 
+  if (!dbReady) {
+    await interaction.editReply('Storage is not ready yet. Retry shortly.');
+    return;
+  }
+
   if (cacheUpdateRunning) {
     await interaction.editReply(`I'm still completing my initial startup procedures. Currently ${startupProgress}% done, try again in a moment please.`);
     return;
@@ -2181,7 +2231,7 @@ async function explainCoinMove(interaction, coinInput) {
 
     let entry = whyCache.get(coin.id);
     if (!entry || Date.now() - entry.generatedAt >= WHY_CACHE_MS) {
-      entry = await aiBudget.shared('why:' + coin.id, async () => {
+      const computeWhy = async () => {
         const result = await runAI(interaction, async () => ai.explainMove(getAnthropicClient(), {
           name: coin.name, symbol: coin.symbol.toUpperCase(),
           facts: coinFactsText(coinFacts(coin)), marketFacts: await marketContextText()
@@ -2190,7 +2240,17 @@ async function explainCoinMove(interaction, coinInput) {
         const value = { text: result.text, sources: result.sources, generatedAt: Date.now() };
         cacheSet(whyCache, coin.id, value);
         return value;
-      });
+      };
+      try {
+        entry = await aiBudget.shared('why:' + coin.id, computeWhy);
+      } catch (err) {
+        // Another concurrent caller hitting their own personal daily limit must not reject us.
+        if (err?.code === 'AI_LIMIT' && err.ownerId && err.ownerId !== interaction.user.id) {
+          entry = await aiBudget.shared('why:' + coin.id, computeWhy);
+        } else {
+          throw err;
+        }
+      }
     }
 
     const embed = new EmbedBuilder()
@@ -2199,7 +2259,8 @@ async function explainCoinMove(interaction, coinInput) {
       .setColor(AI_EMBED_COLOR)
       .setFooter({ text: 'AI summary · prices from CoinGecko · not financial advice' })
       .setTimestamp(new Date(entry.generatedAt));
-    if (coin.image) embed.setThumbnail(coin.image);
+    const thumb = safeImageUrl(coin.image);
+    if (thumb) embed.setThumbnail(thumb);
     const sources = sourcesField(entry.sources);
     if (sources) embed.addFields(sources);
     await interaction.editReply({ embeds: [embed] });
@@ -2265,6 +2326,7 @@ function aiMarketDeps() {
       }));
     },
     ethGas: async () => {
+      if (!keys.etherscan) return { error: 'Etherscan is not configured.' };
       // The URL carries the Etherscan key, so errors here describe the failure without it.
       const res = await fetch(`https://api.etherscan.io/v2/api?chainid=1&module=gastracker&action=gasoracle&apikey=${keys.etherscan}`);
       if (!res.ok) return { error: `Etherscan returned HTTP ${res.status}` };
@@ -2282,7 +2344,11 @@ function aiMarketDeps() {
 
 async function answerAsk(interaction, rawQuestion) {
   const startedAt = Date.now();
-  const question = rawQuestion.trim().slice(0, ASK_MAX_QUESTION_CHARS);
+  const question = String(rawQuestion || '').trim().slice(0, ASK_MAX_QUESTION_CHARS);
+  if (!question) {
+    await interaction.editReply('Please enter a question to ask.');
+    return;
+  }
   try {
     const result = await runAI(interaction, () => ai.answerQuestion(getAnthropicClient(), question, buildMarketTools(aiMarketDeps())));
     recordAiCall('ask', result.usage, aiContext(interaction, startedAt));
@@ -2385,7 +2451,7 @@ function matchGuess(guess, pool) {
  * @param {string} query
  * @returns {Promise<Array<{id: string, symbol: string, name: string, rank: number|null}>>}
  */
-async function suggestCoinsFor(query, allowAI, interaction) {
+async function suggestCoinsFor(query, allowAI) {
   const key = coinSuggest.normalize(query);
   if (key.length < 2) return [];
   const cached = suggestionCache.get(key);
@@ -2399,7 +2465,7 @@ async function suggestCoinsFor(query, allowAI, interaction) {
   if (allowAI && aiSettings.coinSuggestions === true && worthAsking && key.length >= 3 && getAnthropicClient()) {
     try {
       const startedAt = Date.now();
-      const result = await aiBudget.shared('guess:' + key, () => runAI(interaction, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100))));
+      const result = await aiBudget.shared('guess:' + key, () => runAI(null, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100))));
       recordAiCall('coin-guess', result.usage, { durationMs: Date.now() - startedAt });
       const guessed = result.guesses.map(guess => matchGuess(guess, pool)).filter(Boolean);
       const seen = new Set();
@@ -2415,7 +2481,7 @@ async function suggestCoinsFor(query, allowAI, interaction) {
 
 /** User input made safe to echo: no markdown, mentions or line breaks. */
 function cleanQuery(query) {
-  return sanitizeCoinGeckoText(query).replace(/[*_~|<>@#\\]/g, '').slice(0, 40);
+  return sanitizeDiscordText(query, 40);
 }
 
 /** Records a lookup a user made that found nothing, with what was suggested. */
@@ -2442,7 +2508,7 @@ function noteCoinMiss(interaction, command, query, suggestions) {
 async function coinNotFoundReply(query, { interaction = null, command }) {
   const personalQuery = ['alert','portfolio','watchlist','tbpa'].includes(command);
   let [suggestions, stock] = await Promise.all([
-    suggestCoinsFor(query, !personalQuery, interaction).catch(() => []),
+    suggestCoinsFor(query, !personalQuery).catch(() => []),
     personalQuery ? null : stockHints.lookup(query)
   ]);
   if (interaction && !personalQuery) noteCoinMiss(interaction, command, query, suggestions);
@@ -2558,19 +2624,31 @@ async function alertContextFor(alert, price) {
 
 const ERROR_LOG_TAIL_BYTES = 1024 * 1024;
 
-/** Every string in keys.api long enough to be a credential. */
+/** Actual credential values from keys.api and the environment, for log redaction. */
 function secretValues() {
   const values = [];
-  const walk = (value) => {
-    if (typeof value === 'string') {
-      if (value.length >= 8) values.push(value);
-    }
-    else if (value && typeof value === 'object') {
-      Object.values(value).forEach(walk);
-    }
+  const SECRET_KEY_NAMES = new Set([
+    'token', 'devToken', 'tsukibot', 'dbots', 'anthropic', 'etherscan', 'infura',
+    'finnhub', 'cryptocompare', 'coinalyze', 'openexchangerates.org',
+    'coingecko', 'coingeckoPro', 'coingeckoDemo', 'coinmarketcapfailover'
+  ]);
+  const add = (value) => {
+    if (typeof value === 'string' && value.length >= 8) values.push(value);
   };
-  walk(keys);
-  if (process.env.ANTHROPIC_API_KEY) values.push(process.env.ANTHROPIC_API_KEY);
+  if (keys && typeof keys === 'object') {
+    for (const [key, value] of Object.entries(keys)) {
+      if (SECRET_KEY_NAMES.has(key) || /^coinmarketcap\d+$/i.test(key) || /(token|secret|password|apikey|api_key)$/i.test(key)) {
+        add(value);
+      }
+    }
+  }
+  for (const envName of [
+    'ANTHROPIC_API_KEY', 'TSUKIBOT_TOKEN', 'TSUKIBOT_DEV_TOKEN', 'TSUKIBOT_DB_PASSWORD',
+    'COINGECKO_API_KEY', 'COINGECKO_PRO_API_KEY', 'ETHERSCAN_API_KEY', 'INFURA_API_KEY',
+    'FINNHUB_API_KEY', 'CRYPTOCOMPARE_API_KEY', 'COINALYZE_API_KEY', 'OPENEXCHANGERATES_APP_ID'
+  ]) {
+    add(process.env[envName]);
+  }
   return values;
 }
 
@@ -2733,7 +2811,7 @@ async function createSchedule(interaction, command, channel, intervalKey, args) 
   });
   if (!inserted) return interaction.editReply('This server has reached the schedule limit.');
   const job = inserted.rows[0];
-  return interaction.editReply(`Scheduled #${job.job_id} · ${SCHEDULABLE_COMMANDS[command]} in ${channel} · ${intervalKey} · first post ${relativeTime(+job.next_due)}. Use /schedule preview to check the content.`);
+  return interaction.editReply(`Scheduled #${job.job_id} · ${SCHEDULABLE_COMMANDS[command]} in ${channel} · ${intervalKey} · first post ${relativeTime(new Date(job.next_due).getTime())}. Use /schedule preview to check the content.`);
 }
 
 async function listSchedules(interaction) {
@@ -2755,7 +2833,7 @@ async function listSchedules(interaction) {
     const lastRun = row.last_run ? `<t:${Math.floor(new Date(row.last_run).getTime() / 1000)}:R>` : 'never';
     description += `\`#${row.job_id}\` **${SCHEDULABLE_COMMANDS[row.command] || row.command}**` +
       `${row.args ? ` (\`${row.args}\`)` : ''} in <#${row.channel_id}>\n` +
-      ` every ${intervalName(row.interval_minutes)} · last posted ${lastRun} · ${row.paused ? 'paused' : 'next ' + relativeTime(+row.next_due)}\n`;
+      ` every ${intervalName(row.interval_minutes)} · last posted ${lastRun} · ${row.paused ? 'paused' : 'next ' + relativeTime(new Date(row.next_due).getTime())}\n`;
   }
 
   const embed = new EmbedBuilder()
@@ -2961,14 +3039,18 @@ client.once('clientReady', async () => {
     },30000).unref();
   }).catch(logStartupFailure('feature snapshot'));
   if (!devMode) {
-    schedule.scheduleJob('5 0 * * *',async () => {
+    schedule.scheduleJob('5 0 * * *', async () => {
       if (!dbReady) return;
-      await telemetryReports.recordFeatureSnapshot();
-      const days = Number(keys.usage?.retentionDays);
-      if (Number.isInteger(days) && days > 0) await telemetryReports.pruneOlderThan(days);
-      await dbPool.query("DELETE FROM tsukibot.ai_usage WHERE created_at < NOW()-INTERVAL '2 days'");
-      await dbPool.query("DELETE FROM tsukibot.deliveries WHERE state='sent' AND delivered_at < NOW()-INTERVAL '30 days'");
-    }).on('error',logStartupFailure('daily maintenance'));
+      try {
+        await telemetryReports.recordFeatureSnapshot();
+        const days = Number(keys.usage?.retentionDays);
+        if (Number.isInteger(days) && days > 0) await telemetryReports.pruneOlderThan(days);
+        await dbPool.query("DELETE FROM tsukibot.ai_usage WHERE created_at < NOW()-INTERVAL '2 days'");
+        await dbPool.query("DELETE FROM tsukibot.deliveries WHERE state='sent' AND delivered_at < NOW()-INTERVAL '30 days'");
+      } catch (err) {
+        logStartupFailure('daily maintenance')(err);
+      }
+    });
   }
   // Resolve who owns the application so /usage has an admin list even when keys.api defines none.
   // For a team-owned app only the team owner is automatically a data admin.
@@ -2987,11 +3069,15 @@ client.once('clientReady', async () => {
   const dash = usageConfig.dashboard;
   const local = ['127.0.0.1','::1','localhost'].includes(dash.host);
   const trustedProxy = process.env.TSUKIBOT_DASHBOARD_PROXY === 'true' && /^https:\/\//.test(dash.publicUrl);
-  if (dash.enabled && (local || trustedProxy) && (!dash.publicUrl || /^https:\/\//.test(dash.publicUrl))) {
-    usageDashboard.start({ host: usageConfig.dashboard.host, port: usageConfig.dashboard.port })
-      .then(() => console.log(pc.green('Usage dashboard listening at ') + pc.cyan(usageDashboardUrl()) +
-        pc.green(' (run /usage dashboard for a sign-in link)')))
-      .catch(logStartupFailure('usage dashboard'));
+  if (dash.enabled) {
+    if ((local || trustedProxy) && (!dash.publicUrl || /^https:\/\//.test(dash.publicUrl))) {
+      usageDashboard.start({ host: usageConfig.dashboard.host, port: usageConfig.dashboard.port })
+        .then(() => console.log(pc.green('Usage dashboard listening at ') + pc.cyan(usageDashboardUrl()) +
+          pc.green(' (run /usage dashboard for a sign-in link)')))
+        .catch(logStartupFailure('usage dashboard'));
+    } else {
+      console.warn(pc.yellow('Usage dashboard was not started: non-loopback host or custom publicUrl requires an https:// publicUrl and TSUKIBOT_DASHBOARD_PROXY=true.'));
+    }
   }
   if (!telemetryCharts.isAvailable()) {
     console.log(pc.yellow('Chart images are unavailable, /usage falls back to text charts: ' + pc.cyan(telemetryCharts.unavailableReason())));
@@ -3069,14 +3155,25 @@ async function postHelp(interaction) {
   const examples = { alert: 'add coin:id:bitcoin price:120000', portfolio: 'set coin:id:ethereum amount:2 cost:2000',
     cg:'coins:btc eth',c:'query:ethusd 4h',convert:'amount:1 from:btc to:usd',watchlist:'',tag:'create name:docs link:https://discord.com' };
   const aiAvailable = Boolean(getAnthropicClient() && dbReady);
+  const hmapPath = 'chartscreens/generated-charts/hmap.png';
+  let hmapFresh;
+  try {
+    hmapFresh = fs.existsSync(hmapPath) && Date.now() - fs.statSync(hmapPath).mtimeMs <= maxQuoteAge;
+  } catch { hmapFresh = false; }
+  const guildOnly = new Set(['schedule', 'tag']);
   const provider = {
-    stocks: keys.finnhub, gas: keys.etherscan, eth: keys.etherscan, ls: keys.coinalyze,
-    c: cluster, hmap: fs.existsSync('chartscreens/generated-charts/hmap.png'), cmc: cmcUpdatedAt,
+    stocks: keys.finnhub, gas: keys.etherscan, eth: keys.etherscan && hasKeccak, ls: keys.coinalyze,
+    c: cluster, hmap: hmapFresh, cmc: Boolean(cmcArrayDict.BTC),
     brief: aiAvailable, why: aiAvailable, ask: aiAvailable, translate: aiAvailable,
     portfolio: dbReady, alert: dbReady, watchlist: dbReady, tbpa: dbReady, 'tbpa-add': dbReady,
-    'tbpa-remove': dbReady, schedule: dbReady && interaction.guildId, tag: dbReady && interaction.guildId
+    'tbpa-remove': dbReady, schedule: dbReady, tag: dbReady
   };
   const unavailable = name => Object.hasOwn(provider, name) && !provider[name];
+  const commandStatus = name => {
+    if (!interaction.guildId && guildOnly.has(name)) return ' (server only)';
+    if (unavailable(name)) return ' (offline)';
+    return '';
+  };
   const guidance = [
     'Alerts, portfolios, watchlists, schedule controls, /privacy and /usage are private. Use /c private:true for private charts.',
     devMode ? 'Development uses simulated BTC and ETH prices.' : 'CoinGecko prices normally refresh every 30 minutes.',
@@ -3085,14 +3182,14 @@ async function postHelp(interaction) {
     topic === 'alert' ? (fastAlertsEnabled ? 'Fast checks share a daily limit.' : 'Fast checks are disabled.') : '',
     keys.support || ''
   ].filter(Boolean).join(' ');
-  const lines = found ? [
-    '**/' + topic + '** · ' + found.description + (unavailable(topic) ? ' (currently unavailable)' : ''),
+  const lines = (found ? [
+    '**/' + topic + '** · ' + found.description + (!interaction.guildId && guildOnly.has(topic) ? ' (server only)' : unavailable(topic) ? ' (currently unavailable)' : ''),
     ...(found.options || []).map(o => o.name + ' — ' + o.description),
     examples[topic] ? 'Example · /' + topic + ' ' + examples[topic] : '',
     guidance
   ] : ['Choose a topic with /help topic or try /cg coins:btc eth.',
     all.filter(c => c.name !== 'usage' || isBotAdmin(interaction.user.id)).map(c =>
-      '/' + c.name + (unavailable(c.name) ? ' (offline)' : '')).join(' · '), guidance];
+      '/' + c.name + commandStatus(c.name)).join(' · '), guidance]).filter(Boolean);
   return sendRows(makeResponder(interaction),'**' + (keys.brand || 'TsukiBot') + ' help**',lines);
 }
 
@@ -3207,9 +3304,22 @@ async function handleAutocomplete(interaction) {
         && n.includes(focused.value.toLowerCase())).slice(0,25).map(name => ({name,value:name})));
     }
     if (interaction.commandName === 'portfolio' && interaction.options.getSubcommand() === 'remove') {
+      if (!dbReady) return await interaction.respond([]);
       const { rows } = await dbPool.query('SELECT coin_id,symbol,coin_name FROM tsukibot.holdings WHERE user_id=$1',[interaction.user.id]);
       return await interaction.respond(rows.filter(r => (r.coin_name+' '+r.symbol).toLowerCase().includes(focused.value.toLowerCase()) && r.coin_id.length <= 97)
         .slice(0,25).map(r => ({name:(r.coin_name + ' · ' + r.coin_id).slice(0,100),value:'id:'+r.coin_id})));
+    }
+    if (interaction.commandName === 'cg' && focused.name === 'coins') {
+      const raw = String(focused.value || '');
+      const sepMatch = /^(.*[\s,])([^\s,]*)$/.exec(raw);
+      if (sepMatch) {
+        const prefix = sepMatch[1];
+        const tail = sepMatch[2];
+        const choices = getCoinSuggestions(tail)
+          .filter(s => (prefix + s.value).length <= 100)
+          .map(s => ({ name: (prefix + s.name).slice(0, 100), value: prefix + s.value }));
+        return await interaction.respond(choices);
+      }
     }
     let suggestions = getCoinSuggestions(focused.value);
     if (interaction.commandName === 'funding') suggestions = suggestions.map(s => ({
@@ -3394,9 +3504,14 @@ async function renderChart(interaction, baseQuery, activeInterval) {
     if (renders.get(key) !== state) return;
     if (Date.now() - start > 90000) throw new Error('Chart expired in queue');
     const query = activeInterval ? swapChartInterval(baseQuery, activeInterval) : baseQuery;
-    const data = { originalQuery: baseQuery, activeInterval, args: ['.tbc', ...query.trim().split(/\s+/)],
+    const isButton = Boolean(interaction.message);
+    const data = { originalQuery: baseQuery, activeInterval, isButton, args: ['.tbc', ...query.trim().split(/\s+/)],
       chartID: ++chartTagID, requestedAt: start,
-      interaction: { editReply: payload => renders.get(key) === state ? interaction.editReply(payload) : Promise.resolve() } };
+      interaction: {
+        editReply: payload => renders.get(key) === state ? interaction.editReply(payload) : Promise.resolve(),
+        followUp: payload => renders.get(key) === state && typeof interaction.followUp === 'function'
+          ? interaction.followUp(payload) : Promise.resolve()
+      } };
     await cluster.execute(data);
   })();
   try { await state.done; }
@@ -3429,9 +3544,14 @@ async function handleUsageCommand(interaction) {
   // Reports are read-only aggregate scans and are always private.
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
+  if (!dbReady && !['health', 'revoke', 'dashboard'].includes(sub)) {
+    await interaction.editReply('Storage is not ready yet. Retry shortly.');
+    return;
+  }
+
   // Flush first so a report run right after a command reflects it, instead of
   // missing the last few seconds still sitting in the write buffer.
-  await telemetry.flush();
+  if (dbReady) await telemetry.flush();
 
   // Every report goes through one renderer, which is also what the window buttons and the report
   // menu call, so a report looks the same however it was reached.
@@ -3456,17 +3576,16 @@ async function handleUsageCommand(interaction) {
       // instead, and says so rather than pretending the file is complete.
       const MAX_ATTACHMENT_BYTES = 7 * 1024 * 1024;
       if (Buffer.byteLength(csv, 'utf8') > MAX_ATTACHMENT_BYTES) {
-        const lines = csv.split('\n');
-        const header = lines[0];
-        let size = Buffer.byteLength(header, 'utf8');
-        const kept = [header];
-        for (const line of lines.slice(1)) {
-          size += Buffer.byteLength(line, 'utf8') + 1;
-          if (size > MAX_ATTACHMENT_BYTES) break;
-          kept.push(line);
+        let lo = 0;
+        let hi = rows.length;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          const candidate = render.renderCsv(rows.slice(0, mid));
+          if (Buffer.byteLength(candidate, 'utf8') <= MAX_ATTACHMENT_BYTES) lo = mid;
+          else hi = mid - 1;
         }
-        csv = kept.join('\n');
-        exported = kept.length - 1;
+        csv = render.renderCsv(rows.slice(0, lo));
+        exported = lo;
       }
 
       const file = new AttachmentBuilder(Buffer.from(csv, 'utf8'), { name: `tsukibot-usage-${days}d.csv` });
@@ -4265,14 +4384,8 @@ async function chartsProcessingCluster() {
   }
 
   // Event handler to be called in case of problems
-  cluster.on('taskerror', (err, data) => {
+  cluster.on('taskerror', (err) => {
     console.log(pc.red(`Puppeteer cluster encountered error processing task: ${err.message}`));
-    // The cluster retries internally; once it gives up, whoever asked for the chart is still sitting
-    // on a deferred reply that nothing else will ever resolve.
-    if (data && data.interaction) {
-      data.interaction.editReply('Sorry, chart generation failed. Please try again in a moment.')
-        .catch(() => { /* interaction may have expired, nothing more we can do */ });
-    }
   });
 
   // Setting the charts task on the cluster
@@ -4423,7 +4536,14 @@ async function chartsProcessingCluster() {
           soft: !data.selfTest, selfTest: !!data.selfTest,
           detail: 'No chart price axis rendered.'
         });
-        throw new Error('No chart price axis rendered');
+        if (data.selfTest) throw new Error('No chart price axis rendered');
+        const msg = 'Could not render a chart for that symbol. Check the ticker or specify an exchange (e.g. `binance:btcusdt`).';
+        if (data.isButton) {
+          await data.interaction.followUp({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
+        } else {
+          await data.interaction.editReply(msg).catch(() => {});
+        }
+        return;
       }
       else {
         console.log(pc.blue(`(ID:${chartID})`) + ` chart validation test ${pc.greenBright('passed!')}`);
@@ -4581,11 +4701,13 @@ async function getCoin360Heatmap() {
       }
     });
 
-    // Take screenshot and save it
-    await page.screenshot({ path: 'chartscreens/generated-charts/hmap.png' });
-    // Free up resources, then close the page
+    // Take screenshot to a temp file and rename atomically so /hmap never reads a half-written PNG.
+    const finalPath = 'chartscreens/generated-charts/hmap.png';
+    const tempPath = finalPath + '.tmp';
+    await page.screenshot({ path: tempPath });
+    await fs.promises.rename(tempPath, finalPath);
+    // Free up resources without closing the cluster-owned page handle.
     await page.goto('about:blank');
-    await page.close();
     console.log(pc.green('Coin360 heatmap image saved to cache!'));
   };
 
@@ -4601,7 +4723,9 @@ async function getCoin360Heatmap() {
 
 // Convert USD price to ETH value
 function convertToETHPrice(priceUSD) {
-  return priceUSD / findCachedCoinById('ethereum')?.current_price;
+  const ethPrice = findCachedCoinById('ethereum')?.current_price;
+  if (!market.validPrice(priceUSD) || !market.validPrice(ethPrice)) return null;
+  return priceUSD / ethPrice;
 }
 
 // Run through new server procedure when the bot joins
@@ -4640,6 +4764,7 @@ function joinProcedure(/*guild*/) {
 // Convert a passed-in USD value to BTC value and return it
 function convertToBTCPrice(priceUSD) {
   const BTCPrice = findCachedCoinById('bitcoin')?.current_price;
+  if (!market.validPrice(priceUSD) || !market.validPrice(BTCPrice)) return null;
   return priceUSD / BTCPrice;
 }
 
@@ -4698,6 +4823,7 @@ function getCurrentCmcKey() {
  ---------------------------------- */
 
 async function getCMCData() {
+  if (!getCurrentCmcKey()) return;
 
   //WARNING! This will pull ALL cmc coins and cost you up to 22 credits (limit/200) on your api account for each call. This is why I alternate keys!
   const limit = devMode ? 100 : 4400;
@@ -4920,18 +5046,10 @@ function loadCGCacheFromFile() {
       if (!Array.isArray(cacheData?.data) || !cacheData.data.length) throw new SyntaxError('Malformed snapshot');
       {
         if (!cacheData.timestamp || cacheData.timestamp > Date.now() || Date.now()-cacheData.timestamp > maxQuoteAge) return false;
-        market.validateSnapshot(cacheData.data,0,CG_MAX_PAGES,maxQuoteAge);
+        market.validateSnapshot(cacheData.data, 0, CG_MAX_PAGES, maxQuoteAge, Date.now(), cacheData.timestamp);
         cacheUpdatedAt = cacheData.timestamp;
         refreshIndex();
         cgArrayDictParsed = [...cacheData.data];
-        // Rebuild the dictionary
-        cgArrayDict = {};
-        for (const coinObject of cacheData.data) {
-          const upperCaseSymbol = coinObject.symbol.toUpperCase();
-          if (!cgArrayDict[upperCaseSymbol]) {
-            cgArrayDict[upperCaseSymbol] = coinObject;
-          }
-        }
         console.log(pc.greenBright('Loaded CoinGecko cache from file (' + cacheData.data.length + ' coins). Commands are available immediately!'));
         console.log(pc.cyan('Cache last updated: ' + new Date(cacheData.timestamp).toLocaleString()));
         return true;
@@ -4975,6 +5093,7 @@ async function getCGData(status) {
 
   // if in dev mode, pre-fill the cache with a few coins and fake prices
   if (devMode) {
+    cgArrayDictParsed = [];
     cgArrayDictParsed.push({
       'id': 'bitcoin',
       'symbol': 'btc',
@@ -5022,7 +5141,7 @@ async function getCGData(status) {
       'last_updated': '2021-01-01T00:00:00.000Z'
     });
     cacheUpdatedAt = Date.now();
-    cgArrayDictParsed.forEach(c => { c.last_updated = new Date().toISOString(); cgArrayDict[c.symbol.toUpperCase()] = c; });
+    cgArrayDictParsed.forEach(c => { c.last_updated = new Date().toISOString(); });
     refreshIndex();
     cacheUpdateRunning = false;
     return;
@@ -5095,16 +5214,15 @@ async function runCGDataPass(status) {
       let res;
       try {
         res = await cgFetch(`/coins/markets?vs_currency=usd&per_page=250&page=${page}&order=market_cap_desc&price_change_percentage=1h,24h,7d,14d,30d,1y`);
+        if (res.ok) {
+          data = await res.json();
+          break;
+        }
       }
       catch (err) {
-        console.log(pc.red(`CG network error on page ${page} (attempt ${attempt}/${CG_PAGE_ATTEMPTS}): ${err.message}`));
+        console.log(pc.red(`CG network/parse error on page ${page} (attempt ${attempt}/${CG_PAGE_ATTEMPTS}): ${err.message}`));
         await sleep(globalCGSleepTimeout);
         continue;
-      }
-
-      if (res.ok) {
-        data = await res.json();
-        break;
       }
 
       console.log(pc.red('CG update error at page: ' + page + ', status: ') + res.status + pc.red(` (attempt ${attempt}/${CG_PAGE_ATTEMPTS})`));
@@ -5166,18 +5284,6 @@ async function runCGDataPass(status) {
   refreshIndex();
   cgArrayDictParsed = [...marketDataFiltered];
 
-  // Build the symbol-keyed cache from scratch and swap it in, rather than upserting into the old
-  // object. Upserting never dropped de-listed coins, so the dictionary only ever grew.
-  const nextCgArrayDict = {};
-  for (const coinObject of marketDataFiltered) {
-    const upperCaseSymbol = coinObject.symbol.toUpperCase();
-    // first one wins, which keeps the highest market cap rank for duplicated tickers
-    if (!nextCgArrayDict[upperCaseSymbol]) {
-      nextCgArrayDict[upperCaseSymbol] = coinObject;
-    }
-  }
-  cgArrayDict = nextCgArrayDict;
-
   if (cacheUpdateRunning) {
     console.log(pc.greenBright(' ▶ 100%\n' + 'CoinGecko data cache initialization complete. Commands are now active.'));
     cacheUpdateRunning = false;
@@ -5202,6 +5308,7 @@ async function runCGDataPass(status) {
 
 // This function queries and updates the local cache of fiat exchange rates (for the convert command)
 async function updateExchangeRates() {
+  if (!keys['openexchangerates.org']) return;
   const res = await fetch(`https://openexchangerates.org/api/latest.json?app_id=${keys['openexchangerates.org']}&base=USD`);
   if (res.ok) {
     const apiRes = await res.json();
@@ -5262,13 +5369,14 @@ function initializeFiles() {
   function json(file, fallback, derived = false) {
     if (!fs.existsSync(file)) return fallback;
     try { return JSON.parse(fs.readFileSync(file,'utf8')); }
-    catch {
-      if (derived) {
+    catch (err) {
+      if (derived && err instanceof SyntaxError) {
         try { fs.renameSync(file,file+'.bad-'+Date.now()); }
         catch { console.warn('Could not quarantine a damaged cache file.'); }
         return fallback;
       }
-      throw new Error('Invalid JSON: ' + file);
+      if (err instanceof SyntaxError) throw new Error('Invalid JSON: ' + file, { cause: err });
+      throw new Error('Could not read ' + file + ': ' + (err?.code || err?.message || err), { cause: err });
     }
   }
   // Full coin list, for resolving anything the market cache does not pre-load.
@@ -5281,7 +5389,11 @@ function initializeFiles() {
   if (!Array.isArray(metadata?.data)) metadata = {data:[]};
   metadata.data = metadata.data.filter(c => c?.slug);
   //api keys
-  keys = json(process.env.TSUKIBOT_KEYS_FILE || './common/keys.api',{});
+  const keysPath = process.env.TSUKIBOT_KEYS_FILE || './common/keys.api';
+  if (process.env.TSUKIBOT_KEYS_FILE && !fs.existsSync(keysPath)) {
+    console.warn(pc.yellow('Warning: TSUKIBOT_KEYS_FILE points to a missing file: ' + keysPath));
+  }
+  keys = json(keysPath, {});
 
   applyEnvironmentOverrides();
   validateRequiredKeys();
@@ -5331,7 +5443,7 @@ function validateRequiredKeys() {
   const missing = requiredKeys.filter(keyName => !keys[keyName]);
   if (missing.length > 0) {
     console.log(pc.red(pc.bold('FATAL: required configuration is missing: ' + missing.join(', '))));
-    console.log(pc.blue('Set these in common/keys.api, or supply them as environment variables (see ENV_KEY_OVERRIDES in main.js).'));
+    console.log(pc.blue('Set these in common/keys.api, or supply them as environment variables (see applyEnvironmentOverrides in main.js).'));
     process.exit(1);
   }
 }
@@ -5516,6 +5628,7 @@ function chartServer() {
       res.status(404).type('text/plain').send('Chart data expired.');
       return;
     }
+    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
     res.type('text/html').send(buildPortfolioChartHtml(entry.payload));
   });
 
@@ -5531,7 +5644,8 @@ function chartServer() {
 
     let query = [];
     if (req.query.query) {
-      query = req.query.query.split(',');
+      const rawQuery = Array.isArray(req.query.query) ? req.query.query.join(',') : String(req.query.query);
+      query = rawQuery.split(',');
     }
 
     const intervalKeys = CHART_INTERVAL_KEYS;
@@ -5588,7 +5702,7 @@ function chartServer() {
     });
 
     res.type('text/html');
-    res.write(`
+    res.write(`<!doctype html><html><head><meta charset="utf-8"></head><body>
     <div id="ccchart-container" style="width:${query.includes('wide') ? '1280' : '720'}px; height: 600px; position:relative; top:-50px; left:-10px;">
       <!-- TradingView Widget BEGIN -->
       <div class="tradingview-widget-container">
@@ -5628,43 +5742,57 @@ function chartServer() {
       <div id="crab3" style="background: url('crab3.png'); background-size:95px; height:109px; width:93px; position:absolute; bottom:0px; right:30%; display:${query.includes('crab') ? 'block' : 'none'};"></div>
       <div id="cryptosoy1" style="background: url('cryptosoy1.png'); background-size:160px; height:263px; width:160px; position:absolute; bottom:0px; left:0px; display:${query.includes('mmsoy') ? 'block' : 'none'};"></div>
       <div id="cryptosoy2" style="background: url('cryptosoy2.png'); background-size:130px; height:318px; width:130px; position:absolute; bottom:-5px; right:0px; display:${query.includes('mmsoy') ? 'block' : 'none'};"></div>
-    </div>`);
+    </div></body></html>`);
     res.end();
   });
   // Bound to loopback on purpose: this server exists only so the bot's own Puppeteer pages can load
   // the TradingView widget. Omitting the host makes Node listen on 0.0.0.0, which exposed it to
   // anyone who could reach the box.
-  app.listen(port, '127.0.0.1', () => {
+  chartServerInstance = app.listen(port, '127.0.0.1', () => {
     console.log(`Chart server listening at http://127.0.0.1:${port}`);
+  });
+  chartServerInstance?.on?.('error', (err) => {
+    console.error(pc.red('Chart server failed: ' + (err?.message || err)));
   });
 }
 
 // Error event logging
 client.on('error', (err) => {
   console.log(pc.red(pc.bold('General bot client Error. ' + pc.cyan('(Likely a connection interruption, check network connection) Here is the details:'))));
-  console.error(err.code || err.name);
+  console.error(redactSecrets(err?.stack || err?.message || String(err), secretValues()));
 });
 
 // Telemetry lives in a memory buffer between flushes, so a restart would otherwise lose the last
 // few seconds of activity. pm2 sends SIGINT on restart and SIGTERM on stop; both drain the buffer
-// before exiting. The timeout is the point: a database that is refusing writes must not turn a
-// restart into a hang, so the drain gets a bounded window and then the process leaves anyway.
+// and close open handles before exiting. The timeout is the point: a database that is refusing
+// writes must not turn a restart into a hang, so shutdown gets a bounded window and exits anyway.
 let shuttingDown = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     if (shuttingDown) return; // a second Ctrl-C should not start a second drain
     shuttingDown = true;
-    console.log(pc.yellow(`\nReceived ${signal}, flushing telemetry before exit...`));
+    console.log(pc.yellow(`\nReceived ${signal}, shutting down cleanly...`));
     try {
-      const written = await Promise.race([
-        telemetry.shutdown(),
-        new Promise(resolve => setTimeout(() => resolve('timeout'), 3000))
+      await Promise.race([
+        (async () => {
+          await schedule.gracefulShutdown?.().catch(() => {});
+          await usageDashboard.stop().catch(() => {});
+          chartServerInstance?.close?.();
+          apiServerInstance?.close?.();
+          await cluster?.close?.().catch(() => {});
+          client.destroy?.();
+          const written = await telemetry.shutdown().catch(() => 0);
+          console.log(pc.green(`Telemetry flushed (${written} events written).`));
+          await dbPool.end().catch(() => {});
+        })(),
+        new Promise(resolve => setTimeout(() => {
+          console.log(pc.yellow('Shutdown timed out, exiting anyway.'));
+          resolve();
+        }, 4000).unref())
       ]);
-      if (written === 'timeout') console.log(pc.yellow('Telemetry flush timed out, exiting anyway.'));
-      else console.log(pc.green(`Telemetry flushed (${written} events written).`));
     }
     catch (err) {
-      console.log(pc.red('Telemetry flush failed on shutdown: ' + pc.cyan(err && err.message)));
+      console.log(pc.red('Shutdown failed: ' + pc.cyan(err && err.message)));
     }
     process.exit(0);
   });
@@ -5681,7 +5809,7 @@ process.on('unhandledRejection', err => {
     return; // without this we asked the process to exit and then carried on logging as if it were survivable
   }
   console.error(pc.redBright('----------------------------------UNHANDLED REJECTION DETECTED----------------------------------'));
-  console.error(err?.code || err?.name || 'Unknown error');
+  console.error(redactSecrets(err?.stack || err?.message || String(err), secretValues()));
   console.error(pc.redBright('------------------------------------------------------------------------------------------------'));
 });
 
@@ -5698,8 +5826,11 @@ apiApp.get('/coin/:ticker', (req, res) => {
 const ip = '127.0.0.1';
 if (!devMode) {
   // Loopback only. This API has no authentication, so it must not be reachable off the host.
-  apiApp.listen(apiAppPort, ip, () => {
+  apiServerInstance = apiApp.listen(apiAppPort, ip, () => {
     console.log(`Prices API server running at http://${ip}:${apiAppPort}`);
+  });
+  apiServerInstance?.on?.('error', (err) => {
+    console.error(pc.red('Prices API server failed: ' + (err?.message || err)));
   });
 }
 

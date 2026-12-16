@@ -39,10 +39,14 @@ function truncate(value, max) {
  * @returns {string}
  */
 function compactNumber(n) {
-  const value = Number(n) || 0;
-  if (value < 1000) return String(value);
-  if (value < 1000000) return (value / 1000).toFixed(value < 10000 ? 1 : 0) + 'k';
-  return (value / 1000000).toFixed(1) + 'm';
+  if (n === null || n === undefined || n === '' || typeof n === 'boolean') return '0';
+  const value = Number(n);
+  if (!Number.isFinite(value)) return '0';
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+  if (abs < 1000) return sign + String(abs);
+  if (abs < 999500) return sign + (abs / 1000).toFixed(abs < 10000 ? 1 : 0) + 'k';
+  return sign + (abs / 1000000).toFixed(1) + 'm';
 }
 
 /**
@@ -50,8 +54,9 @@ function compactNumber(n) {
  * @returns {string}
  */
 function formatDuration(ms) {
-  if (ms === null || ms === undefined || isNaN(ms)) return '-';
+  if (ms === null || ms === undefined || ms === '' || typeof ms === 'boolean') return '-';
   const value = Number(ms);
+  if (!Number.isFinite(value)) return '-';
   if (value < 1000) return Math.round(value) + 'ms';
   if (value < 60000) return (value / 1000).toFixed(1) + 's';
   return (value / 60000).toFixed(1) + 'm';
@@ -94,7 +99,7 @@ function formatRelative(date, now) {
  * @returns {string}
  */
 function formatRate(rate) {
-  if (rate === null || rate === undefined || !Number.isFinite(Number(rate))) return 'n/a';
+  if (rate === null || rate === undefined || rate === '' || typeof rate === 'boolean' || !Number.isFinite(Number(rate))) return 'n/a';
   const value = Number(rate);
   if (value === 0) return '0';
   if (value >= 10) return String(Math.round(value));
@@ -126,17 +131,23 @@ function percent(part, total, decimals = 1) {
  * @param {Array<{key: string, label: string, width?: number, align?: 'left'|'right', format?: Function}>} columns
  * @returns {string} newline separated, ready for a code fence
  */
+function singleLine(value) {
+  return String(value).replace(/[\r\n]+/g, ' ');
+}
+
 function renderTable(rows, columns) {
   if (!rows || rows.length === 0) return 'No data yet.';
 
   const cells = rows.map(row => columns.map(column => {
     const raw = column.format ? column.format(row[column.key], row) : row[column.key];
-    return truncate(raw === null || raw === undefined ? '-' : raw, column.width || 20);
+    return truncate(raw === null || raw === undefined ? '-' : singleLine(raw), column.width || 20);
   }));
 
   const widths = columns.map((column, i) => {
-    const longest = Math.max(column.label.length, ...cells.map(row => row[i].length));
-    return Math.min(longest, column.width || 20);
+    const maxW = column.width || 20;
+    const headerLen = Math.min(singleLine(column.label).length, maxW);
+    const longest = Math.max(headerLen, ...cells.map(row => row[i].length));
+    return Math.min(longest, maxW);
   });
 
   const line = (values) => values
@@ -144,7 +155,7 @@ function renderTable(rows, columns) {
     .join('  ')
     .trimEnd();
 
-  const header = line(columns.map(c => c.label));
+  const header = line(columns.map((c, i) => truncate(singleLine(c.label), widths[i])));
   const rule = widths.map(w => '─'.repeat(w)).join('  ');
   return [header, rule, ...cells.map(line)].join('\n');
 }
@@ -182,11 +193,11 @@ function renderBarChart(items, options = {}) {
   const valueWidth = Math.max(...items.map(item => compactNumber(item.value).length));
 
   return items.map(item => {
-    const value = Number(item.value) || 0;
+    const value = Math.max(0, Number(item.value) || 0);
     // A nonzero value always gets at least one block, so "rare but real" never
     // renders as an empty row indistinguishable from zero.
     const filled = value === 0 ? 0 : Math.max(1, Math.round(value / max * width));
-    return truncate(item.label, labelWidth).padEnd(labelWidth) + ' ' +
+    return truncate(singleLine(item.label), labelWidth).padEnd(labelWidth) + ' ' +
       '█'.repeat(filled).padEnd(width) + ' ' +
       compactNumber(value).padStart(valueWidth);
   }).join('\n');
@@ -270,7 +281,11 @@ function renderCsv(rows) {
     const text = typeof value === 'object' && !(value instanceof Date)
       ? JSON.stringify(value)
       : String(value instanceof Date ? value.toISOString() : value);
-    return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+    // Neutralize spreadsheet formula triggers (CWE-1236) while keeping plain negative numbers intact.
+    const safe = ((/^[\t\r ]*[=+\-@|]/.test(text) || /^[\t\r]/.test(text)) && !/^-?\d+(\.\d+)?$/.test(text))
+      ? "'" + text
+      : text;
+    return /[",\n\r]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
   };
 
   return [
@@ -287,19 +302,28 @@ function renderCsv(rows) {
  * @returns {string}
  */
 function codeBlock(text, limit = 1024) {
-  const fence = 6; // ```\n and \n```
-  const body = String(text || '');
-  if (body.length + fence <= limit) return '```\n' + body + '\n```';
+  const open = '```\n';
+  const close = '\n```';
+  const fence = open.length + close.length; // 8 characters
+  // Prevent untrusted values (guild names, error lines) from breaking out of the code fence.
+  const body = String(text || '').replace(/```/g, '``\u200b`');
+  if (body.length + fence <= limit) return open + body + close;
 
+  const suffix = '\n… truncated';
+  const budget = Math.max(0, limit - fence - suffix.length);
   const lines = body.split('\n');
   const kept = [];
-  let used = fence + 20; // headroom for the truncation note
+  let used = 0;
   for (const line of lines) {
-    if (used + line.length + 1 > limit) break;
+    const added = (kept.length ? 1 : 0) + line.length;
+    if (used + added > budget) break;
     kept.push(line);
-    used += line.length + 1;
+    used += added;
   }
-  return '```\n' + kept.join('\n') + '\n… truncated\n```';
+  if (kept.length === 0 && budget > 0) {
+    kept.push(truncate(lines[0], budget));
+  }
+  return open + kept.join('\n') + suffix + close;
 }
 
 module.exports = {

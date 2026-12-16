@@ -100,7 +100,7 @@ function parseCookies(header) {
     const idx = part.indexOf('=');
     if (idx < 1) continue;
     const name = part.slice(0, idx).trim();
-    if (!name) continue;
+    if (!name || name === '__proto__' || name === 'constructor' || name === 'prototype' || Object.hasOwn(out, name)) continue;
     let value = part.slice(idx + 1).trim();
     if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
     try {
@@ -211,6 +211,7 @@ function createDashboard({
   telemetry = null,
   getBudget = () => DEFAULT_BUDGET,
   secure = false,
+  trustProxy = secure ? 'loopback' : false,
   readiness = null,
   registeredCommands = [],
   log = () => { },
@@ -222,6 +223,7 @@ function createDashboard({
 
   const sessions = new Map(); // browser cookie -> expiry (epoch ms)
   const tokens = new Map(); // sign-in code -> login deadline and session lifetime
+  const MAX_ACTIVE_TOKENS = 200;
 
   function purgeExpired(now = Date.now()) {
     for (const [key, expiry] of sessions) if (expiry <= now) sessions.delete(key);
@@ -245,6 +247,7 @@ function createDashboard({
    */
   function mintToken(ttlMs = DEFAULT_TOKEN_TTL_MS) {
     purgeExpired();
+    if (tokens.size >= MAX_ACTIVE_TOKENS) tokens.delete(tokens.keys().next().value);
     const ttl = Number(ttlMs);
     const life = Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_TOKEN_TTL_MS;
     const token = crypto.randomBytes(16).toString('hex');
@@ -268,10 +271,12 @@ function createDashboard({
   // Consume the link before handing out a separate cookie. A copy of the original
   // URL is then useless even while the browser session is still active.
   function redeem(token) {
+    if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) return null;
     purgeExpired();
     const entry = tokens.get(token);
     if (!entry) return null;
     tokens.delete(token);
+    if (sessions.size >= MAX_ACTIVE_TOKENS) sessions.delete(sessions.keys().next().value);
     const session = crypto.randomBytes(16).toString('hex');
     sessions.set(session, Date.now() + entry.life);
     return session;
@@ -281,24 +286,31 @@ function createDashboard({
 
   const app = express();
   app.disable('x-powered-by');
+  if (trustProxy) app.set('trust proxy', trustProxy);
+
+  const DASH_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
   // Security headers and the token gate, for everything but the health probe.
   app.use((req, res, next) => {
     res.set('X-Frame-Options', 'DENY');
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Referrer-Policy', 'no-referrer');
+    res.set('Content-Security-Policy', DASH_CSP);
+    if (secure) res.set('Strict-Transport-Security', 'max-age=31536000');
 
-    if (['/healthz','/readyz','/livez'].includes(req.path)) {
+    const normalizedPath = req.path.toLowerCase().replace(/\/+$/, '') || '/';
+    if (['/healthz', '/readyz', '/livez'].includes(normalizedPath)) {
       next();
       return;
     }
 
     res.set('Cache-Control', 'no-store');
-    if (secure && req.get('x-forwarded-proto') !== 'https' && !req.secure) {
+    if (secure && !req.secure) {
       return res.status(403).end();
     }
     const queryToken = first(req.query.token);
-    if (queryToken !== undefined) {
+    if (req.method === 'GET' && queryToken !== undefined) {
       const session = redeem(queryToken);
       if (session) {
         const remainingMs = sessions.get(session) - Date.now();
@@ -309,11 +321,20 @@ function createDashboard({
           path: '/',
           maxAge: remainingMs
         });
-        const target = new URL(req.originalUrl, 'http://localhost');
-        target.searchParams.delete('token');
-        const pathname = target.pathname === '/' ? '/dash' : target.pathname;
+        let pathname = '/dash';
+        let search = '';
+        try {
+          const target = new URL(req.originalUrl, 'http://localhost');
+          if (target.origin === 'http://localhost' && /^\/(?![/\\])/.test(target.pathname)) {
+            target.searchParams.delete('token');
+            pathname = target.pathname === '/' ? '/dash' : target.pathname;
+            search = target.search;
+          }
+        } catch {
+          // Malformed originalUrl falls back safely to /dash.
+        }
         res.set('Cache-Control', 'no-store');
-        res.redirect(302, pathname + target.search);
+        res.redirect(302, pathname + search);
         return;
       }
       // An invalid ?token= falls through: the cookie may still be good.
@@ -334,9 +355,16 @@ function createDashboard({
   });
 
   app.get('/livez', (req, res) => res.json({ ok: true }));
-  app.get(['/healthz','/readyz'], (req, res) => {
+  app.get(['/healthz', '/readyz'], async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    const ok = !readiness || readiness();
+    let ok = true;
+    if (readiness) {
+      try {
+        ok = Boolean(await readiness());
+      } catch {
+        ok = false;
+      }
+    }
     res.status(ok ? 200 : 503).json({ ok });
   });
 
@@ -431,9 +459,9 @@ function createDashboard({
     };
   }, { flush: false }));
 
-  api.get('/overview', handle(async (req, { days }) => {
+  api.get('/overview', handle(async (req, { days, tz }) => {
     const [overview, comparison, storage] = await Promise.all([
-      reports.getOverview(days),
+      reports.getOverview(days, tz),
       reports.getOverviewComparison(days),
       reports.getStorageStats()
     ]);
@@ -470,8 +498,8 @@ function createDashboard({
     return { name, subcommands, coverage, values };
   }));
 
-  api.get('/users', handle(async (req, { days, limit }) => ({
-    users: await reports.getTopUsers(days, limit)
+  api.get('/users', handle(async (req, { days, limit, tz }) => ({
+    users: await reports.getTopUsers(days, limit, tz)
   })));
 
   api.get('/guilds', handle(async (req, { days, limit }) => ({
@@ -511,7 +539,7 @@ function createDashboard({
   api.get('/growth', handle(async (req, { days, tz }) => {
     const [growth, retention, churn] = await Promise.all([
       reports.getGrowth(days, tz),
-      reports.getRetention(days),
+      reports.getRetention(days, tz),
       reports.getChurn(days)
     ]);
     return { growth: plainDays(growth), retention, churn };
@@ -545,12 +573,12 @@ function createDashboard({
 
   // Standing state (alerts, portfolios, schedules, watchlists) plus what happened
   // to those features in the window and the daily snapshots that give it a trend.
-  api.get('/features', handle(async (req, { days }) => {
+  api.get('/features', handle(async (req, { days, tz }) => {
     const limit = clampInt(req.query.limit, 1, MAX_FEATURE_LIMIT, DEFAULT_FEATURE_LIMIT);
     const [inventory, activity, snapshots] = await Promise.all([
       reports.getFeatureInventory(limit),
       reports.getFeatureActivity(days),
-      reports.getFeatureSnapshots(days)
+      reports.getFeatureSnapshots(days, tz)
     ]);
     return { inventory, activity, snapshots: plainDays(snapshots) };
   }));
@@ -588,21 +616,22 @@ function createDashboard({
   });
 
   // Express 5 forwards thrown and rejected errors here (e.g. a missing static file).
-  // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
     const status = err && Number.isInteger(err.status) ? err.status : 500;
     if (status >= 500) logError(`Telemetry dashboard: ${req.method} ${req.path} failed: ${err?.name}`, err);
     res.set('Cache-Control', 'no-store');
     if (req.path.startsWith('/api/')) {
       res.status(status).json({ error: status >= 500 ? 'Internal error' : (err?.message || 'Bad request') });
     } else {
-      res.status(status).type('text/plain').send(status === 404 ? 'Not found' : 'Internal error');
+      res.status(status).type('text/plain').send(status === 404 ? 'Not found' : (status >= 500 ? 'Internal error' : (err?.message || 'Bad request')));
     }
   });
 
   /* ---- lifecycle -------------------------------------------------------- */
 
   let server = null;
+  let starting = null;
 
   /**
    * Starts listening. Resolves once bound; rejects on a bind error such as
@@ -611,28 +640,30 @@ function createDashboard({
    * @returns {Promise<import('http').Server>}
    */
   function start({ host = '127.0.0.1', port = DEFAULT_PORT } = {}) {
-    return new Promise((resolve, reject) => {
-      if (server) {
-        resolve(server);
-        return;
-      }
+    if (server) return Promise.resolve(server);
+    if (starting) return starting;
+    starting = new Promise((resolve, reject) => {
       const s = http.createServer(app);
       const onError = (err) => {
         s.removeListener('listening', onListening);
+        starting = null;
         reject(err);
       };
       const onListening = () => {
         s.removeListener('error', onError);
         server = s;
+        starting = null;
         s.on('error', (err) => logError('Telemetry dashboard server error: ' + (err && err.message), err));
         const addr = s.address();
-        log(`Telemetry dashboard listening at http://${addr.address}:${addr.port}/dash`);
+        const hostLabel = addr.address.includes(':') ? `[${addr.address}]` : addr.address;
+        log(`Telemetry dashboard listening at http://${hostLabel}:${addr.port}/dash`);
         resolve(s);
       };
       s.once('error', onError);
       s.once('listening', onListening);
       s.listen(port, host);
     });
+    return starting;
   }
 
   /**

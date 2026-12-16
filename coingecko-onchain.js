@@ -1,6 +1,9 @@
+'use strict';
+
 const PUBLIC_API_BASE_URL = 'https://api.coingecko.com/api/v3';
 const PRO_API_BASE_URL = 'https://pro-api.coingecko.com/api/v3';
 const GECKOTERMINAL_API_BASE_URL = 'https://api.geckoterminal.com/api/v2';
+const ONCHAIN_TIMEOUT_MS = 10000;
 
 class CoinGeckoOnchainError extends Error {
   constructor(message, status) {
@@ -16,8 +19,13 @@ function isLikelyContractAddress(value) {
   const address = value.trim();
   if (/^0x[a-fA-F0-9]{40}$/.test(address)) return true;
 
-  // Non-EVM addresses (for example Solana) do not share one universal format.
-  return address.length >= 32 && address.length <= 128 && !/\s/.test(address);
+  // Reject URLs, whitespace, EVM transaction hashes (66-char 0x...), and multi-hyphen CoinGecko slugs.
+  if (address.includes('://')) return false;
+  if (/^0x[a-fA-F0-9]{64}$/.test(address)) return false;
+  if (/^[a-z]+(-[a-z0-9]+){2,}$/.test(address)) return false;
+
+  // Non-EVM addresses (Solana base58, Sui/Move coin types, TON, Cosmos, etc.).
+  return /^[A-Za-z0-9:_.-]{32,128}$/.test(address);
 }
 
 function getApiConfig(keys = {}, env = process.env) {
@@ -54,12 +62,16 @@ function getOnchainPath(apiConfig, path) {
 async function requestJson(path, apiConfig, fetchImpl) {
   let response;
   try {
-    response = await fetchImpl(apiConfig.baseUrl + path, {
+    const init = {
       headers: {
         accept: 'application/json',
         ...apiConfig.headers
       }
-    });
+    };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      init.signal = AbortSignal.timeout(ONCHAIN_TIMEOUT_MS);
+    }
+    response = await fetchImpl(apiConfig.baseUrl + path, init);
   }
   catch {
     throw new CoinGeckoOnchainError('CoinGecko could not be reached. Please try again shortly.');
@@ -86,32 +98,47 @@ async function requestJson(path, apiConfig, fetchImpl) {
   }
 }
 
+function toFiniteNumber(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 function getTokenAndNetwork(searchResult, contractAddress, requestedNetwork) {
-  const normalize = address => /^0x[\da-f]{40}$/i.test(address) ? address.toLowerCase() : address;
+  if (!searchResult || typeof searchResult !== 'object') return null;
+  const normalize = address => typeof address === 'string' && /^0x[\da-f]{40}$/i.test(address) ? address.toLowerCase() : address;
   const normalizedAddress = normalize(contractAddress);
-  const tokens = (searchResult.included || []).filter(item =>
-    item.type === 'token' && normalize(item.attributes?.address) === normalizedAddress
+  const included = Array.isArray(searchResult.included) ? searchResult.included : [];
+  const tokens = included.filter(item =>
+    item && item.type === 'token' && typeof item.attributes?.address === 'string' &&
+    normalize(item.attributes.address) === normalizedAddress
   );
 
   if (tokens.length === 0) return null;
 
-  const pools = searchResult.data || [];
+  const pools = Array.isArray(searchResult.data) ? searchResult.data : [];
   const candidates = [];
   for (const token of tokens) {
     for (const pool of pools) {
+      if (!pool || typeof pool !== 'object') continue;
       const relationships = pool.relationships || {};
       const isTokenInPool = relationships.base_token?.data?.id === token.id ||
         relationships.quote_token?.data?.id === token.id;
       if (!isTokenInPool) continue;
 
-      const network = relationships.network?.data?.id ||
-        token.id.substring(0, token.id.length - token.attributes.address.length - 1);
+      let network = relationships.network?.data?.id || '';
+      if (!network && typeof token.id === 'string' && typeof token.attributes?.address === 'string') {
+        const suffix = '_' + token.attributes.address;
+        if (token.id.endsWith(suffix) && token.id.length > suffix.length) {
+          network = token.id.slice(0, -suffix.length);
+        }
+      }
       if (!network || (requestedNetwork && network !== requestedNetwork)) continue;
 
       candidates.push({
         network: network,
         token: token,
-        reserve: Number(pool.attributes?.reserve_in_usd) || 0
+        reserve: toFiniteNumber(pool.attributes?.reserve_in_usd) || 0
       });
     }
   }
@@ -137,23 +164,25 @@ async function lookupWithApiConfig(contractAddress, apiConfig, fetchImpl, networ
     apiConfig,
     fetchImpl
   );
-  const attributes = tokenResult.data?.attributes;
-  if (!attributes || attributes.price_usd == null) {
+  const attributes = tokenResult?.data?.attributes;
+  const priceUsd = toFiniteNumber(attributes?.price_usd);
+  if (!attributes || priceUsd === null || priceUsd <= 0) {
     throw new CoinGeckoOnchainError('CoinGecko found the token, but no current price is available.');
   }
 
-  const topPool = (tokenResult.included || []).find(item => item.type === 'pool');
+  const included = Array.isArray(tokenResult.included) ? tokenResult.included : [];
+  const topPoolId = tokenResult.data?.relationships?.top_pools?.data?.[0]?.id;
+  const topPool = (topPoolId && included.find(item => item && item.type === 'pool' && item.id === topPoolId)) ||
+    included.find(item => item && item.type === 'pool');
   return {
     address: attributes.address || contractAddress,
-    name: attributes.name || match.token.attributes.name || 'Unknown token',
-    symbol: attributes.symbol || match.token.attributes.symbol || 'TOKEN',
+    name: attributes.name || match.token.attributes?.name || 'Unknown token',
+    symbol: attributes.symbol || match.token.attributes?.symbol || 'TOKEN',
     network: match.network,
-    priceUsd: Number(attributes.price_usd),
-    priceChange24h: topPool?.attributes?.price_change_percentage?.h24 == null
-      ? null
-      : Number(topPool.attributes.price_change_percentage.h24),
-    marketCapUsd: attributes.market_cap_usd == null ? null : Number(attributes.market_cap_usd),
-    volume24hUsd: attributes.volume_usd?.h24 == null ? null : Number(attributes.volume_usd.h24)
+    priceUsd,
+    priceChange24h: toFiniteNumber(topPool?.attributes?.price_change_percentage?.h24),
+    marketCapUsd: toFiniteNumber(attributes.market_cap_usd),
+    volume24hUsd: toFiniteNumber(attributes.volume_usd?.h24)
   };
 }
 

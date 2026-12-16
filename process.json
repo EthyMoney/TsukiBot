@@ -12,13 +12,12 @@
         "stuff"
       ],
       "watch": false,
-      "args": [
-        "--color"
-      ],
+      "kill_timeout": 5000,
       "env": {
-        "DEBUG_COLORS": true
+        "NODE_ENV": "production",
+        "FORCE_COLOR": "1"
       },
-      "node-args": [
+      "node_args": [
         "--max-old-space-size=6144"
       ]
     }

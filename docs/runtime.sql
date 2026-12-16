@@ -2,8 +2,20 @@
 -- Supply TSUKIBOT_RUNTIME_PASSWORD only for first creation.
 \set ON_ERROR_STOP on
 \getenv runtime_password TSUKIBOT_RUNTIME_PASSWORD
-SELECT format('CREATE ROLE tsuki_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'runtime_password')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tsuki_runtime') \gexec
+SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tsuki_runtime') AS role_exists \gset
+\if :role_exists
+\else
+  \if :{?runtime_password}
+    SELECT length(:'runtime_password') > 0 AS has_password \gset
+    \if :has_password
+      SELECT format('CREATE ROLE tsuki_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'runtime_password') \gexec
+    \else
+      DO $$ BEGIN RAISE EXCEPTION 'TSUKIBOT_RUNTIME_PASSWORD must not be empty when creating tsuki_runtime.'; END $$;
+    \endif
+  \else
+    DO $$ BEGIN RAISE EXCEPTION 'TSUKIBOT_RUNTIME_PASSWORD must be set when creating tsuki_runtime.'; END $$;
+  \endif
+\endif
 GRANT USAGE ON SCHEMA tsukibot TO tsuki_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   tsukibot.pricealerts, tsukibot.alert_requests, tsukibot.holdings, tsukibot.watch_assets, tsukibot.scheduled_posts,

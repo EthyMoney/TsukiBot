@@ -90,9 +90,10 @@ over this file. That is what lets the Docker setup run without a keys file at al
 The names are:
 
   TSUKIBOT_TOKEN, TSUKIBOT_DEV_TOKEN, TSUKIBOT_DB_PASSWORD, TSUKIBOT_DB_ADDRESS,
+  TSUKIBOT_DB_USER, TSUKIBOT_DB_NAME, TSUKIBOT_KEYS_FILE,
   ETHERSCAN_API_KEY, INFURA_API_KEY, FINNHUB_API_KEY, CRYPTOCOMPARE_API_KEY,
   COINALYZE_API_KEY, OPENEXCHANGERATES_APP_ID, COINGECKO_API_KEY,
-  COINGECKO_PRO_API_KEY
+  COINGECKO_PRO_API_KEY, TSUKIBOT_DASHBOARD_PROXY, TSUKIBOT_DASHBOARD_TRUST_PROXY
 
 The Anthropic key is read from ANTHROPIC_API_KEY, which is the standard name their
 SDK already looks for.
@@ -186,6 +187,7 @@ Monday digest to the application owner without any configuration.
     "defaults":  { "timezone": "America/Chicago", "days": 30, "limit": 15 },
     "images":    true,
     "creditBudget": 10000,
+    "retentionDays": null,
     "recipients": ["123456789012345678"],
     "dashboard": { "enabled": true, "host": "127.0.0.1", "port": 8090,
                    "publicUrl": "", "tokenTtlHours": 12 },

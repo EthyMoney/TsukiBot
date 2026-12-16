@@ -44,10 +44,14 @@ const RPC_TIMEOUT_MS = 10000;
  * @returns {number}
  */
 function hexToNumber(hex) {
-  if (typeof hex !== 'string' || !/^0x[0-9a-f]+$/i.test(hex)) {
+  if (typeof hex !== 'string' || !/^0x[0-9a-f]{1,16}$/i.test(hex)) {
     throw new TypeError(`Not a hex quantity: ${hex}`);
   }
-  return Number(BigInt(hex));
+  const value = BigInt(hex);
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError('Hex quantity exceeds Number.MAX_SAFE_INTEGER');
+  }
+  return Number(value);
 }
 
 /**
@@ -96,6 +100,13 @@ function namehash(name) {
   return '0x' + node.toString('hex');
 }
 
+function stripRpcSecret(err, rpcUrl) {
+  const safeMsg = String(err && err.message ? err.message : err || 'network error')
+    .split(rpcUrl).join('[rpc-url]')
+    .replace(/(infura\.io\/v3\/)[A-Za-z0-9_-]+/gi, '$1[redacted]');
+  return new Error(`ENS lookup failed: ${safeMsg}`);
+}
+
 /**
  * Owner of an ENS name in the registry, read with a single eth_call. An
  * unregistered name returns the zero address, as web3's ens.getOwner did.
@@ -105,20 +116,26 @@ function namehash(name) {
  * @returns {Promise<string>} checksummed owner address
  */
 async function getEnsOwner(rpcUrl, name, fetchImpl = fetch) {
-  const res = await fetchImpl(rpcUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'eth_call',
-      params: [{ to: ENS_REGISTRY, data: '0x' + OWNER_SELECTOR + namehash(name).slice(2) }, 'latest']
-    }),
-    signal: AbortSignal.timeout(RPC_TIMEOUT_MS)
-  });
+  let res;
+  try {
+    res = await fetchImpl(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_call',
+        params: [{ to: ENS_REGISTRY, data: '0x' + OWNER_SELECTOR + namehash(name).slice(2) }, 'latest']
+      }),
+      signal: AbortSignal.timeout(RPC_TIMEOUT_MS)
+    });
+  } catch (err) {
+    throw stripRpcSecret(err, rpcUrl);
+  }
   // The endpoint URL carries the Infura key, so no error here may include it.
   if (!res.ok) throw new Error(`ENS lookup failed with HTTP ${res.status}`);
   const body = await res.json();
+  if (!body || typeof body !== 'object') throw new Error('ENS lookup returned an unexpected result');
   if (body.error) throw new Error(`ENS lookup failed: ${body.error.message || body.error.code}`);
   if (typeof body.result !== 'string' || !/^0x[0-9a-f]{64}$/i.test(body.result)) {
     throw new Error('ENS lookup returned an unexpected result');
@@ -126,15 +143,33 @@ async function getEnsOwner(rpcUrl, name, fetchImpl = fetch) {
   return checksum(body.result.slice(-40));
 }
 
+const ensClients = new Map();
+
+function getEnsClient(rpcUrl) {
+  let client = ensClients.get(rpcUrl);
+  if (!client) {
+    const { createPublicClient, http } = require('viem');
+    const { mainnet } = require('viem/chains');
+    client = createPublicClient({
+      chain: mainnet,
+      transport: http(rpcUrl, { timeout: RPC_TIMEOUT_MS, retryCount: 0 }),
+      ccipRead: false
+    });
+    if (ensClients.size >= 8) ensClients.delete(ensClients.keys().next().value);
+    ensClients.set(rpcUrl, client);
+  }
+  return client;
+}
+
 /** Resolve the wallet address for a balance query. The registry owner can be a different account. */
-async function resolveEns(rpcUrl, name) {
-  const { createPublicClient, http } = require('viem');
-  const { mainnet } = require('viem/chains');
-  const client = createPublicClient({
-    chain: mainnet, transport: http(rpcUrl, { timeout: RPC_TIMEOUT_MS, retryCount: 0 }),
-    ccipRead: false
-  });
-  return client.getEnsAddress({ name: ens_normalize(name) });
+async function resolveEns(rpcUrl, name, { client } = {}) {
+  const normalized = ens_normalize(name);
+  const rpcClient = client || getEnsClient(rpcUrl);
+  try {
+    return await rpcClient.getEnsAddress({ name: normalized });
+  } catch (err) {
+    throw stripRpcSecret(err, rpcUrl);
+  }
 }
 
 module.exports = {

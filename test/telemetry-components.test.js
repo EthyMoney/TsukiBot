@@ -131,13 +131,25 @@ test('buildUsageComponents assembles the rows a report reply carries', () => {
   assert.deepEqual(components.buildUsageComponents('nope', {}), []);
 });
 
-test('the prune confirmation names the row count and is red', () => {
-  const [row] = components.buildPruneComponents(90, 12345);
-  const json = row.toJSON();
-  assert.equal(json.components[0].custom_id, 'usage-prune:90:12345');
-  assert.equal(json.components[0].label, 'Delete 12,345 events');
-  assert.equal(json.components[0].style, 4, 'ButtonStyle.Danger');
-  assert.equal(json.components[1].custom_id, 'usage-prune-cancel');
+test('buildWindowRow produces unique custom_ids for every report including command detail', () => {
+  for (const report of REPORT_NAMES) {
+    const row = components.buildWindowRow(report, { days: 30, limit: 15, timezone: 'UTC', name: 'portfolio' });
+    assert.ok(row, `expected window row for ${report}`);
+    const ids = row.toJSON().components.map(c => c.custom_id);
+    assert.equal(new Set(ids).size, ids.length, `duplicate custom_ids in ${report}: ${ids.join(', ')}`);
+    for (const id of ids) {
+      assert.ok(Buffer.byteLength(id) <= components.CUSTOM_ID_MAX, `custom_id too long: ${id}`);
+      const parsed = components.parseUsageCustomId(id);
+      assert.equal(parsed.report, report);
+      if (report === 'command') assert.equal(parsed.state.name, 'portfolio');
+    }
+  }
+  // Colons in state.name are stripped so they cannot break field splitting.
+  assert.equal(components.normalizeState({ name: 'foo:bar' }).name, 'foobar');
+});
+
+test('buildPruneResolvedComponents disables the button after completion', () => {
   const [done] = components.buildPruneResolvedComponents('Deleted');
   assert.equal(done.toJSON().components[0].disabled, true);
+  assert.equal(done.toJSON().components[0].label, 'Deleted');
 });

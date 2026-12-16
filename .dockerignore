@@ -20,14 +20,16 @@ stuff
 # docker-compose reads POSTGRES_PASSWORD from .env on the host. Without these
 # entries the file lands in the build context and the DB password is baked into
 # an image layer, where it survives even if a later layer deletes the file.
-.env
-.env.*
+**/.env
+**/.env.*
 !.env.example
-# Any stray credential material that happens to be sitting in the repo root.
-*.pem
-*.key
-*.p12
-keys.api
+# Any stray credential material anywhere in the repo.
+**/*.pem
+**/*.key
+**/*.p12
+**/keys.api
+**/keys.api.*
+**/*-keys.json
 
 # --- installed / generated at build time ------------------------------------
 node_modules
@@ -81,5 +83,3 @@ tags.json
 # devDependencies are omitted from node_modules anyway.
 test
 test-support
-alertsTesting.js
-scheduledactiontestinhell.js

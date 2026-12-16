@@ -38,6 +38,14 @@ const needsStorage = new Set([
 // These handlers check access or configuration first and choose their own reply visibility.
 const selfAcknowledging = new Set(['usage', 'why', 'ask', 'translate']);
 
+function applyPrivateFlags(interaction, payload) {
+  const next = typeof payload === 'string' ? { content: payload } : { ...payload };
+  if (interaction.ephemeral || privateCommands.has(interaction.commandName)) {
+    next.flags = (next.flags || 0) | MessageFlags.Ephemeral;
+  }
+  return next;
+}
+
 function makeResponder(interaction) {
   return {
     // expose the guild for legacy functions that read channel.guild.name
@@ -46,16 +54,16 @@ function makeResponder(interaction) {
     interaction,
     send(payload) {
       if (interaction.replied) {
-        const next = typeof payload === 'string' ? { content: payload } : { ...payload };
-        if (interaction.ephemeral || privateCommands.has(interaction.commandName))
-          next.flags = MessageFlags.Ephemeral;
-        return interaction.followUp(next);
+        return interaction.followUp(applyPrivateFlags(interaction, payload));
       }
-      return interaction.deferred ? interaction.editReply(payload) : interaction.reply(payload);
+      if (interaction.deferred) return interaction.editReply(payload);
+      return interaction.reply(applyPrivateFlags(interaction, payload));
     },
     // The user got an explanation, but the quote or other requested work still failed.
-    fail(message) {
-      interaction.failure = new Error('Provider unavailable');
+    fail(message, code) {
+      const err = new Error(typeof code === 'string' && code ? code : 'Provider unavailable');
+      if (typeof code === 'string' && code) err.code = code;
+      interaction.failure = err;
       return this.send(message);
     }
   };
@@ -71,7 +79,7 @@ async function dispatch(interaction, { dbReady, telemetry, handle, log = console
       await interaction.deferReply(hidden ? { flags: MessageFlags.Ephemeral } : {});
     }
     if (needsStorage.has(command) && !dbReady) {
-      await reply.fail('Storage is not ready yet. Retry shortly.');
+      await reply.fail('Storage is not ready yet. Retry shortly.', 'STORAGE_NOT_READY');
     } else {
       await handle({ command, opts, author, reply });
     }
@@ -80,23 +88,30 @@ async function dispatch(interaction, { dbReady, telemetry, handle, log = console
     if (!interaction.replied) throw new Error('Missing response');
   } catch (err) {
     interaction.failure = err;
-    log('Command failed', command, err.code || err.name);
+    log('Command failed', command, err?.code || err?.name || 'Error');
     // 10062 "Unknown interaction" means Discord has already discarded this interaction — the bot
     // was restarting, or took longer than the 3 second window to acknowledge it. There is nothing
     // left to reply to, so attempting one only produces a second, more confusing error.
-    if (err.code !== 10062) {
-      await reply
-        .send('Unable to complete /' + command + '. Try again shortly or see /help topic:' + command + '.')
-        .catch(() => {});
+    if (err?.code !== 10062) {
+      const content = 'Unable to complete /' + command + '. Try again shortly or see /help topic:' + command + '.';
+      const fallback = !interaction.deferred && !interaction.replied && selfAcknowledging.has(command)
+        ? { content, flags: MessageFlags.Ephemeral }
+        : content;
+      await reply.send(fallback).catch(() => {});
     }
   } finally {
     // Don't write a new usage record for someone asking us to delete their usage records.
-    if (command !== 'privacy')
-      telemetry.recordCommand(interaction, {
-        outcome: interaction.failure?.code === 10062 ? 'expired' : interaction.failure ? 'error' : 'ok',
-        error: interaction.failure,
-        durationMs: Date.now() - startedAt
-      });
+    if (command !== 'privacy') {
+      try {
+        telemetry.recordCommand(interaction, {
+          outcome: interaction.failure?.code === 10062 ? 'expired' : interaction.failure ? 'error' : 'ok',
+          error: interaction.failure,
+          durationMs: Date.now() - startedAt
+        });
+      } catch {
+        // Telemetry must never break command completion.
+      }
+    }
   }
 }
 module.exports = { dispatch, makeResponder };

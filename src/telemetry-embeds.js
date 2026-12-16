@@ -149,7 +149,7 @@ function isoDay(value) {
  */
 async function buildUsageOverview(days, timezone, { image = false, compare = false } = {}) {
   const [stats, series, storage, comparison] = await Promise.all([
-    telemetryReports.getOverview(days),
+    telemetryReports.getOverview(days, timezone),
     // The text sparkline is one character per day and cannot show more than ~60;
     // the image has no such limit.
     telemetryReports.getDailySeries(image ? days : Math.min(days, 60), timezone),
@@ -158,6 +158,7 @@ async function buildUsageOverview(days, timezone, { image = false, compare = fal
   ]);
 
   const events = Number(stats.events) || 0;
+  const userEvents = Math.max(0, events - (Number(stats.system_events) || 0));
   const embed = usageEmbed('Usage overview', days, timezone);
 
   const volume = render.renderKeyValue([
@@ -166,7 +167,7 @@ async function buildUsageOverview(days, timezone, { image = false, compare = fal
     ['Autocomplete', render.compactNumber(stats.autocomplete_events)],
     ['Buttons', render.compactNumber(stats.button_events)],
     ['Automated', render.compactNumber(stats.system_events)],
-    ['From DMs', render.compactNumber(stats.dm_events) + ' (' + render.percent(stats.dm_events, events) + ')']
+    ['From DMs', render.compactNumber(stats.dm_events) + ' (' + render.percent(stats.dm_events, userEvents) + ')']
   ]);
 
   const reach = render.renderKeyValue([
@@ -316,7 +317,7 @@ async function buildUsageUsers(days, limit) {
   }
 
   const table = render.renderTable(rows, [
-    { key: 'username', label: 'User', width: 16 },
+    { key: 'username', label: 'User', width: 16, format: (v, row) => v || (row && row.user_id) || '-' },
     { key: 'events', label: 'Events', align: 'right', width: 7, format: render.compactNumber },
     { key: 'active_days', label: 'Days', align: 'right', width: 5 },
     { key: 'distinct_commands', label: 'Cmds', align: 'right', width: 5 },
@@ -352,7 +353,7 @@ async function buildUsageGuilds(days, limit) {
   }
 
   const table = render.renderTable(rows, [
-    { key: 'guild_name', label: 'Server', width: 20 },
+    { key: 'guild_name', label: 'Server', width: 20, format: (v, row) => v || (row && row.guild_id) || '-' },
     { key: 'events', label: 'Events', align: 'right', width: 7, format: render.compactNumber },
     { key: 'users', label: 'Users', align: 'right', width: 6, format: render.compactNumber },
     { key: 'favorite_command', label: 'Favorite', width: 12 },
@@ -472,20 +473,21 @@ async function buildUsageCommandDetail(command, days) {
   // Leaderboard names fold the subcommand in ("portfolio show"); the detail
   // queries key on the bare command, so only the first token is used.
   const name = String(command || '').replace(/^\//, '').trim().toLowerCase().split(/\s+/)[0] || '';
+  const displayName = render.truncate(name.replace(/[`\r\n]/g, ''), 64) || '(unknown)';
   const [subcommands, coverage, values] = await Promise.all([
     telemetryReports.getSubcommandSplit(name, days),
     telemetryReports.getOptionCoverage(name, days),
     telemetryReports.getParameterUsage(name, days, 25)
   ]);
 
-  const embed = usageEmbed(`/${name} usage`, days);
+  const embed = usageEmbed(`/${displayName} usage`, days);
   const total = subcommands.reduce((sum, row) => sum + Number(row.uses), 0);
 
   if (total === 0) {
-    return textOnly(embed.setDescription(`No recorded invocations of \`/${name}\` in this window. Check the spelling, or widen the window.`));
+    return textOnly(embed.setDescription(`No recorded invocations of \`/${displayName}\` in this window. Check the spelling, or widen the window.`));
   }
 
-  embed.setDescription(`**${render.compactNumber(total)}** invocations of \`/${name}\`.`);
+  embed.setDescription(`**${render.compactNumber(total)}** invocations of \`/${displayName}\`.`);
 
   if (subcommands.length > 1 || (subcommands[0] && subcommands[0].subcommand !== '(none)')) {
     embed.addFields({
@@ -548,8 +550,8 @@ async function buildUsageErrors(days, limit, { image = false, compare = false } 
     embed.setDescription('✅ No command errors recorded in this window.');
   }
   else {
-    const total = errors.reduce((sum, row) => sum + Number(row.occurrences), 0);
-    const priorTotal = (prior || []).reduce((sum, row) => sum + Number(row.occurrences), 0);
+    const total = Number(errors[0]?.total_occurrences) || errors.reduce((sum, row) => sum + Number(row.occurrences), 0);
+    const priorTotal = Number(prior?.[0]?.total_occurrences) || (prior || []).reduce((sum, row) => sum + Number(row.occurrences), 0);
     embed.setDescription(`**${render.compactNumber(total)}** failures across **${errors.length}** distinct faults.` +
       (compare ? ` ${deltaText(total, priorTotal)} vs the ${days} days before.` : ''));
 
@@ -601,7 +603,7 @@ async function buildUsageErrors(days, limit, { image = false, compare = false } 
 async function buildUsageGrowth(days, timezone, { image = false } = {}) {
   const [growth, retention, churn] = await Promise.all([
     telemetryReports.getGrowth(days, timezone),
-    telemetryReports.getRetention(days),
+    telemetryReports.getRetention(days, timezone),
     telemetryReports.getChurn(days).catch(() => null)
   ]);
 
@@ -623,11 +625,12 @@ async function buildUsageGrowth(days, timezone, { image = false } = {}) {
   );
 
   if (!image) {
+    const sparkRows = growth.slice(-60);
     embed.addFields({
-      name: 'Daily active users',
+      name: sparkRows.length < growth.length ? `Daily active users (last ${sparkRows.length}d)` : 'Daily active users',
       value: render.codeBlock(
-        render.renderSparkline(growth.map(row => row.active_users)) + '\n' +
-        'new      ' + render.renderSparkline(growth.map(row => row.new_users))
+        render.renderSparkline(sparkRows.map(row => row.active_users)) + '\n' +
+        'new      ' + render.renderSparkline(sparkRows.map(row => row.new_users))
       )
     });
   }
@@ -792,7 +795,7 @@ async function buildUsageStorage(days) {
   const storage = await telemetryReports.getStorageStats();
   const writer = telemetry.getWriterStats();
   const embed = usageEmbed('Telemetry storage', days)
-    .setDescription('Nothing is pruned automatically. Use `/usage prune` when the table gets large.')
+    .setDescription('Rows are kept unless `usage.retentionDays` is set; use `/usage prune` to remove older rows on demand.')
     .addFields({
       name: 'Table',
       value: render.codeBlock(render.renderKeyValue([

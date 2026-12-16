@@ -25,13 +25,11 @@
  * @returns {number|string} the value with at most 2 decimals, or unchanged
  */
 function trimDecimalPlaces(x) {
-  if (x > 10 && x.toString().indexOf('.') !== -1) {
-    x = parseFloat(x);
-    return x.toFixed(2); //shorten the decimal places
+  const n = Number(x);
+  if (Number.isFinite(n) && Math.abs(n) > 10 && String(x).indexOf('.') !== -1) {
+    return n.toFixed(2); // shorten the decimal places
   }
-  else {
-    return x;
-  }
+  return x;
 }
 
 /**
@@ -53,15 +51,37 @@ function numberWithCommas(x) {
  * @returns {string|null} null only when num is null
  */
 function abbreviateNumber(num, fixed) {
-  if (num === null) { return null; } // terminate early
-  if (num === 0) { return '0'; } // terminate early
-  fixed = (!fixed || fixed < 0) ? 0 : fixed; // number of decimal places to show
-  const b = (num).toPrecision(2).split('e'), // get power
-    k = b.length === 1 ? 0 : Math.floor(Math.min(b[1].slice(1), 14) / 3), // floor at decimals, ceiling at trillions
-    c = k < 1 ? num.toFixed(0 + fixed) : (num / Math.pow(10, k * 3)).toFixed(1 + fixed), // divide by power
-    d = c < 0 ? c : Math.abs(c), // enforce -0 is 0
-    e = d + ['', 'k', 'm', 'b', 't'][k]; // append power
-  return e;
+  if (num == null || typeof num === 'boolean' || num === '' || !Number.isFinite(Number(num))) { return null; }
+  const value = Number(num);
+  if (value === 0) { return '0'; } // terminate early
+  fixed = (!fixed || fixed < 0) ? 0 : Math.floor(fixed); // number of decimal places to show
+  const abs = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  const b = abs.toPrecision(2).split('e'); // get power from positive magnitude
+  const exp = b.length === 1 ? 0 : parseInt(b[1], 10);
+  const k = exp < 3 ? 0 : Math.floor(Math.min(exp, 14) / 3); // floor at <1k, ceiling at trillions
+  const c = k < 1 ? abs.toFixed(fixed) : (abs / Math.pow(10, k * 3)).toFixed(1 + fixed);
+  // Normalize '-0' to '0' and trim redundant trailing zeros for positive/negative consistently.
+  const d = Number(c) === 0 ? '0' : String(Number(c));
+  return (d === '0' ? '' : sign) + d + ['', 'k', 'm', 'b', 't'][k];
+}
+
+/**
+ * Formats a plain decimal string without scientific notation for tiny positive values.
+ * @param {number} abs positive finite number
+ * @param {number} sigDigits
+ * @returns {string}
+ */
+function formatSmallDecimal(abs, sigDigits = 6) {
+  const str = abs.toPrecision(sigDigits);
+  if (!/[eE]/.test(str)) return str.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
+  const [mantissa, expStr] = str.split(/[eE]/);
+  const exp = parseInt(expStr, 10);
+  const digits = mantissa.replace('.', '');
+  if (exp < 0) {
+    return ('0.' + '0'.repeat(-exp - 1) + digits).replace(/0+$/, '');
+  }
+  return Number(str).toString();
 }
 
 /**
@@ -71,10 +91,14 @@ function abbreviateNumber(num, fixed) {
  * @returns {string}
  */
 function formatUsd(value) {
-  if (value == null || isNaN(value)) return 'n/a';
-  if (value !== 0 && Math.abs(value) < 1e-8) return '$' + Number(Number(value).toPrecision(6));
-  if (value >= 1) return '$' + numberWithCommas(Number(value).toFixed(2));
-  return '$' + trimDecimalPlaces(Number(value).toFixed(8));
+  if (value == null || value === '' || typeof value === 'boolean') return 'n/a';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 'n/a';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  if (abs !== 0 && abs < 1e-8) return sign + '$' + formatSmallDecimal(abs, 6);
+  if (abs >= 1) return sign + '$' + numberWithCommas(abs.toFixed(2));
+  return sign + '$' + trimDecimalPlaces(abs.toFixed(8));
 }
 
 /**
@@ -88,8 +112,12 @@ function formatUsd(value) {
  * @returns {string}
  */
 function formatUsdAmount(value) {
-  if (value == null || isNaN(value)) return 'n/a';
-  return '$' + numberWithCommas(Number(value).toFixed(2));
+  if (value == null || value === '' || typeof value === 'boolean') return 'n/a';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 'n/a';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  return sign + '$' + numberWithCommas(abs.toFixed(2));
 }
 
 /**
@@ -100,83 +128,128 @@ function formatUsdAmount(value) {
 function respectBracketsSpaceSplit(input) {
   let i = 0, stack = [], parts = [], part = '';
   while (i < input.length) {
-    let c = input[i]; i++;  // get character
-    if (c == ' ' && stack.length == 0) {
-      parts.push(part.replace(/"/g, '\\"'));  // append part
-      part = '';  // reset part accumulator
+    const c = input[i]; i++;
+    if (c === ' ' && stack.length === 0) {
+      if (part.length > 0) parts.push(part);
+      part = '';
       continue;
     }
-    if (c == '[') stack.push(c);  // begin square brace
-    else if (c == ']' && stack[stack.length - 1] == '[') stack.pop();  // end square brace
-    part += c; // append character to current part
+    if (c === '[') stack.push(c);
+    else if (c === ']' && stack[stack.length - 1] === '[') stack.pop();
+    part += c;
   }
-  if (part.length > 0) parts.push(part.replace(/"/g, '\\"'));  // append remaining part
+  if (part.length > 0) {
+    if (stack.length > 0) parts.push(...part.split(' ').filter(Boolean));
+    else parts.push(part);
+  }
   return parts;
 }
 
 /**
  * Breaks a string into chunks of at most `len` characters without splitting a
- * word. Used to stay under Discord's message and embed field size limits.
+ * word where possible, hard-splitting any single token that exceeds `len`.
  * @param {string} str
  * @param {number} len
  * @returns {string[]}
  */
 function chunkString(str, len) {
-  const input = respectBracketsSpaceSplit(str.trim());
-  let [index, output] = [0, []];
-  output[index] = '';
-  input.forEach(word => {
-    let temp = `${output[index]} ${word}`.trim();
-    if (temp.length <= len) {
-      output[index] = temp;
-    } else {
-      index++;
-      output[index] = word;
-    }
-  });
-  return output;
-}
+  const maxLen = Math.max(1, Math.floor(Number(len) || 1));
+  const trimmed = String(str || '').trim();
+  if (!trimmed) return [''];
+  const tokens = respectBracketsSpaceSplit(trimmed);
+  const output = [];
+  let current = '';
 
-/**
- * True when the string contains only ASCII letters and digits. An empty string
- * returns true, matching the original behavior callers rely on.
- * @param {string} str
- * @returns {boolean}
- */
-function isAlphaNumeric(str) {
-  let code, i, len;
-  for (i = 0, len = str.length; i < len; i++) {
-    code = str.charCodeAt(i);
-    if (!(code > 47 && code < 58) && // numeric (0-9)
-      !(code > 64 && code < 91) && // upper alpha (A-Z)
-      !(code > 96 && code < 123)) { // lower alpha (a-z)
-      return false;
+  const pushOversized = (word) => {
+    for (let i = 0; i < word.length; i += maxLen) {
+      output.push(word.slice(i, i + maxLen));
+    }
+  };
+
+  for (const word of tokens) {
+    if (!word) continue;
+    if (!current) {
+      if (word.length <= maxLen) current = word;
+      else pushOversized(word);
+      continue;
+    }
+    const candidate = current + ' ' + word;
+    if (candidate.length <= maxLen) {
+      current = candidate;
+    } else {
+      output.push(current);
+      if (word.length <= maxLen) {
+        current = word;
+      } else {
+        current = '';
+        pushOversized(word);
+      }
     }
   }
-  return true;
+  if (current) output.push(current);
+  return output.length ? output : [''];
 }
 
 /**
- * Loose URL check used to validate tag links.
+ * Sanitizes untrusted text for safe display in Discord messages/embeds: strips
+ * line breaks, markdown formatting, and link brackets so untrusted coin names
+ * or user inputs cannot inject masked phishing links or break layouts.
+ * @param {any} value
+ * @param {number} [maxLen]
+ * @returns {string}
+ */
+function sanitizeDiscordText(value, maxLen = 160) {
+  return String(value ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[[\]()*_~|`<>\\@#]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * Validates that an image URL is an absolute HTTP(S) URL suitable for Discord
+ * embed thumbnails and author icons (CoinGecko sometimes returns "missing_large.png").
+ * @param {any} url
+ * @returns {string|null}
+ */
+function safeImageUrl(url) {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host === '::1' ||
+      /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safe HTTP(S) URL check using the WHATWG URL parser (replaces the old regex
+ * that suffered from exponential backtracking).
  * @param {string} str
  * @returns {boolean}
  */
 function validURL(str) {
-  const pattern = new RegExp('^(https?:\\/\\/)?' + // protocol
-    '((([a-z\\d]([a-z\\d-]*[a-z\\d])*)\\.)+[a-z]{2,}|' + // domain name
-    '((\\d{1,3}\\.){3}\\d{1,3}))' + // OR ip (v4) address
-    '(\\:\\d+)?(\\/[-a-z\\d%_.~+]*)*' + // port and path
-    '(\\?[;&a-z\\d%_.~+=-]*)?' + // query string
-    '(\\#[-a-z\\d_]*)?$', 'i'); // fragment locator
-  return !!pattern.test(str);
-}
-
-/**
- * @param {string} string
- * @returns {string}
- */
-function capitalizeFirstLetter(string) {
-  return string.charAt(0).toUpperCase() + string.slice(1);
+  if (typeof str !== 'string') return false;
+  const trimmed = str.trim();
+  if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) return false;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : 'https://' + trimmed;
+    const url = new URL(withScheme);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    return url.hostname.includes('.') && !url.hostname.startsWith('.') && !url.hostname.endsWith('.');
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -191,13 +264,14 @@ function sleep(ms) {
 
 module.exports = {
   abbreviateNumber,
-  capitalizeFirstLetter,
   chunkString,
+  formatSmallDecimal,
   formatUsd,
   formatUsdAmount,
-  isAlphaNumeric,
   numberWithCommas,
   respectBracketsSpaceSplit,
+  safeImageUrl,
+  sanitizeDiscordText,
   sleep,
   trimDecimalPlaces,
   validURL

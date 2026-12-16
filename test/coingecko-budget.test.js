@@ -65,21 +65,40 @@ test('the market cache is capped instead of walking every listed coin', () => {
     'pages, which at a 30 minute cadence is roughly ten times a demo key\'s entire monthly quota.');
 });
 
+function functionBody(signature) {
+  const start = mainSource.indexOf(signature);
+  assert.notEqual(start, -1, `${signature} not found in main.js`);
+  let depth = 0;
+  let i = mainSource.indexOf('{', start);
+  assert.notEqual(i, -1, `opening brace not found for ${signature}`);
+  for (; i < mainSource.length; i++) {
+    if (mainSource[i] === '{') depth++;
+    else if (mainSource[i] === '}') {
+      depth--;
+      if (depth === 0) return mainSource.slice(start, i + 1);
+    }
+  }
+  assert.fail(`unbalanced braces in ${signature}`);
+}
+
 test('the cache pass no longer spends a credit on /coins/list', () => {
   // That call existed only to compute a progress percentage, and cost one credit on every pass.
-  const passStart = mainSource.indexOf('async function runCGDataPass');
-  assert.notEqual(passStart, -1, 'runCGDataPass not found');
-  const passBody = mainSource.slice(passStart, passStart + 4000);
-  assert.ok(!passBody.includes('cgFetch(\'/coins/list'),
+  const passBody = functionBody('async function runCGDataPass');
+  assert.ok(!passBody.includes("cgFetch('/coins/list"),
     'runCGDataPass fetches /coins/list again; that is one wasted credit per pass for a progress bar');
 });
 
 test('the pagination loop actually honors the page cap', () => {
   // A cap that the loop condition ignores is worse than no cap, because it reads as safe.
-  const passStart = mainSource.indexOf('async function runCGDataPass');
-  const passBody = mainSource.slice(passStart, passStart + 6000);
+  const passBody = functionBody('async function runCGDataPass');
   assert.match(passBody, /while \(lastResSize == 250 && page <= CG_MAX_PAGES\)/,
     'the do/while must terminate on CG_MAX_PAGES, not only on a short page');
+});
+
+test('updateCoins runs twice a day as budgeted', () => {
+  const match = /scheduleJob\('([^']+)'[^)]*?updateCoins/.exec(mainSource);
+  assert.ok(match, 'could not find the schedule for updateCoins');
+  assert.equal(match[1], '0 0,12 * * *');
 });
 
 test('scheduled CoinGecko work stays inside the demo quota', () => {
@@ -117,8 +136,7 @@ test('scheduled CoinGecko work stays inside the demo quota', () => {
 test('ordinary alerts cost nothing when every watched coin is in the cache', () => {
   // The normal case, and the whole point of following the cache: an alert on a top-1,000 coin
   // spends no credits at all. A regression here would be invisible until the quota ran out.
-  const scanStart = mainSource.indexOf('async function runPriceAlertScan');
-  const scanBody = mainSource.slice(scanStart, mainSource.indexOf('\n}', scanStart));
+  const scanBody = functionBody('async function runPriceAlertScan');
 
   assert.match(scanBody, /const uncached = coinIds\.filter\(id => prices\[id\] === undefined\)/,
     'the scan must work out which coins the cache cannot price');
@@ -133,9 +151,7 @@ test('ordinary alerts cost nothing when every watched coin is in the cache', () 
 test('ordinary price alerts cannot fall back to a per-minute live fetch', () => {
   // The scan runs every minute. Any path that fetches on something other than the interval puts
   // the cost straight back to 1,440 a day, which is more than four times the daily budget.
-  const scanStart = mainSource.indexOf('async function runPriceAlertScan');
-  assert.notEqual(scanStart, -1, 'runPriceAlertScan not found');
-  const scanBody = mainSource.slice(scanStart, mainSource.indexOf('\n}', scanStart));
+  const scanBody = functionBody('async function runPriceAlertScan');
 
   assert.match(scanBody, /lastAlertLiveFetch >= ALERT_UNCACHED_INTERVAL_MS/,
     'the live quote fetch must be gated on ALERT_UNCACHED_INTERVAL_MS');
@@ -159,9 +175,7 @@ test('slow-moving endpoints are cached rather than fetched per command', () => {
 });
 
 test('CoinGecko requests record attempt counts for usage estimates', () => {
-  const fetchStart = mainSource.indexOf('async function cgFetch');
-  assert.notEqual(fetchStart, -1, 'cgFetch not found');
-  const fetchBody = mainSource.slice(fetchStart, fetchStart + 2000);
+  const fetchBody = functionBody('async function cgFetch') + '\n' + functionBody('function trackedProvider');
   assert.match(fetchBody, /telemetry\.recordSystemEvent\('coingecko-call'/,
     'cgFetch must record each call, or /usage credits has nothing to report');
   assert.match(fetchBody, /ratelimited/, 'a 429 still spends the request and should be distinguishable');
@@ -179,9 +193,7 @@ test('coins outside the cached pages are still reachable', () => {
 test('autocomplete still covers the full coin list, not just the cached pages', () => {
   // cgCoinList carries {id, symbol, name} for every listed coin and costs no credits to search,
   // so shrinking the market cache must not shrink discovery.
-  const suggestStart = mainSource.indexOf('function getCoinSuggestions');
-  assert.notEqual(suggestStart, -1, 'getCoinSuggestions not found');
-  const body = mainSource.slice(suggestStart, mainSource.indexOf('\n}', suggestStart));
+  const body = functionBody('function getCoinSuggestions');
   assert.ok(body.includes('cgCoinList'),
     'autocomplete only searches the market cache, so it would stop suggesting most coins');
 });

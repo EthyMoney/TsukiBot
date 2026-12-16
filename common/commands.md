@@ -15,9 +15,10 @@ Use `/invite` to generate a link for the running bot. Allow View Channel, Send M
 
 ## Prices
 
-### `/cg <coins>`
+### `/cg <coins> [network]`
 Get CoinGecko prices for one or more coins. This is the fastest and most commonly used price command, and it supports thousands of coins listed on CoinGecko plus tokens tracked by CoinGecko Onchain. Provide tickers, full names, or one token contract address.
 + `coins` *(required)* — space-separated tickers or names, e.g. `btc eth glm` or `bitcoin`, or one contract address, e.g. `0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2`
++ `network` *(optional)* — chain/network ID for a single contract address lookup, e.g. `eth`, `base`, or `solana`
 
 If a coin can't be found, the bot suggests what you probably meant, e.g. `etherium` → **Ethereum (ETH)**. Typos are matched locally. If the bot owner has enabled AI suggestions for public searches, you can even try a description like "the dog coin with a hat".
 
@@ -58,9 +59,10 @@ Example: `/convert amount:100 from:eth to:usd`
 
 Every chart comes with timeframe buttons underneath it (15M, 1H, 4H, 1D, 1W). Click one to re-render the same chart at that interval without retyping the command.
 
-### `/c <query>`
+### `/c <query> [private]`
 Generate a TradingView chart and post it as an image in the channel. The `query` is very flexible — provide a pair, then optionally an exchange, an interval, and one or more indicators, all in the same field.
 + `query` *(required)* — pair plus optional exchange / interval / indicators, e.g. `ethusd binance 4h rsi macd`
++ `private` *(optional)* — set `true` to keep the chart and controls visible only to you
 
 Supported options inside the query:
 + **Pairs:** anything TradingView supports. For cryptos a full pair works best, e.g. `btcusd` instead of just `btc`.
@@ -143,16 +145,16 @@ Look up an Ethereum address balance, a transaction, or an ENS name. The bot auto
 ## Personal Price Array
 Your own personal watchlist of coins (sourced from CoinGecko) that you can call up at any time.
 
-### `/tbpa`
-Show your personal coin price array.
+### `/watchlist` (or `/tbpa`)
+Show your saved coin watchlist.
 
 ### `/tbpa-add <coins>`
-Add one or more coins to your personal price array.
-+ `coins` *(required)* — space-separated tickers to add.
+Add one or more coins to your personal watchlist.
++ `coins` *(required)* — space-separated tickers or `id:<slug>` entries to add.
 
 ### `/tbpa-remove <coins>`
-Remove one or more coins from your personal price array.
-+ `coins` *(required)* — space-separated tickers to remove.
+Remove one or more coins from your personal watchlist.
++ `coins` *(required)* — space-separated tickers or `id:<slug>` entries to remove.
 
 <br>
 
@@ -240,7 +242,7 @@ View a tag.
 List all tags in this server.
 
 ### `/tag delete <name>`
-Only the person who created a tag can delete it, or a moderator with the **Manage Messages** permission.
+Only the person who created a tag can delete it, or a moderator with the **Manage Messages** or **Manage Server** permission.
 Delete a tag.
 + `name` *(required)* — tag name
 

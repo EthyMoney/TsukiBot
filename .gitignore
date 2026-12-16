@@ -8,12 +8,17 @@ common/keys.api
 # Anything derived from the keys file is just as sensitive as the file itself.
 # The bare path above does not cover keys.api.bak / .backup-<date> / .old etc.
 common/keys.api.*
+keys.api
+keys.api.*
+*keys*.json
 # Credential material and env files, wherever they land in the tree.
 .env
 .env.*
 !.env.example
 *.pem
+*.key
 *.p12
+*.log
 common/shortcuts.json
 common/metadata.json
 common/coinsCGtickers.json
@@ -22,6 +27,7 @@ stuff
 .vs
 .jshintrc
 *.png
+!public/*.png
 chartscreens
 .vscode
 common/coins.json
@@ -34,3 +40,4 @@ common/cgCache.json
 common/metadata.partial.json
 common/*.json.bad-*
 common/*.json.*.tmp
+tags.json.*.tmp

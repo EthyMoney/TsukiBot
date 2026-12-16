@@ -16,9 +16,31 @@
 
 'use strict';
 
+const { sanitizeDiscordText } = require('./util/format');
+
 /** Lower case, letters and digits only, so "Shiba-Inu" and "shiba inu" compare equal. */
 function normalize(value) {
   return String(value || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+const normalizedCache = new WeakMap();
+
+function prepareCoins(coins) {
+  if (!Array.isArray(coins)) return [];
+  const cached = normalizedCache.get(coins);
+  if (cached && cached.length === coins.length) return cached.items;
+  const items = [];
+  for (const coin of coins) {
+    if (!coin || !coin.id || !coin.symbol) continue;
+    items.push({
+      coin,
+      sym: normalize(coin.symbol),
+      name: normalize(coin.name),
+      id: normalize(coin.id)
+    });
+  }
+  normalizedCache.set(coins, { length: coins.length, items });
+  return items;
 }
 
 /**
@@ -30,19 +52,26 @@ function normalize(value) {
  */
 function editDistance(a, b, max) {
   if (Math.abs(a.length - b.length) > max) return max + 1;
-  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  const lenB = b.length;
+  let prev = new Uint16Array(lenB + 1);
+  let curr = new Uint16Array(lenB + 1);
+  for (let j = 0; j <= lenB; j++) prev[j] = j;
   for (let i = 1; i <= a.length; i++) {
-    const current = [i];
+    curr[0] = i;
     let rowMin = i;
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost);
-      if (current[j] < rowMin) rowMin = current[j];
+    const chA = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lenB; j++) {
+      const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
     }
     if (rowMin > max) return max + 1;
-    previous = current;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
   }
-  return previous[b.length];
+  return prev[lenB];
 }
 
 /** How far off a query of this length may be and still count as a typo. */
@@ -66,7 +95,7 @@ function allowedDistance(length) {
  *          score is the edit distance plus one for an unranked coin; 0 or 1 is a close match
  */
 function suggestCoins(query, coins, { limit = 3 } = {}) {
-  const q = normalize(query);
+  const q = normalize(String(query || '').slice(0, 80));
   if (q.length < 2) return [];
   const maxName = allowedDistance(q.length);
   const maxSymbol = q.length >= 3 ? 1 : 0;
@@ -77,12 +106,8 @@ function suggestCoins(query, coins, { limit = 3 } = {}) {
   };
 
   const scored = [];
-  for (const coin of coins || []) {
-    if (!coin || !coin.symbol) continue;
-    const name = normalize(coin.name);
-    const id = normalize(coin.id);
-
-    let distance = Math.min(within(q, normalize(coin.symbol), maxSymbol), within(q, name, maxName), within(q, id, maxName));
+  for (const { coin, sym, name, id } of prepareCoins(coins)) {
+    let distance = Math.min(within(q, sym, maxSymbol), within(q, name, maxName), within(q, id, maxName));
     if (q.length >= 3 && (name.startsWith(q) || id.startsWith(q))) distance = Math.min(distance, 1);
     if (distance === Infinity) continue;
     // A coin outside the market cap rankings counts as one edit further away. CoinGecko lists
@@ -125,7 +150,13 @@ function looksDescriptive(query) {
  * @returns {string}
  */
 function formatSuggestions(suggestions) {
-  const named = (suggestions || []).map(s => `**${s.name} (${String(s.symbol).toUpperCase()})**`);
+  const named = (suggestions || [])
+    .map(s => {
+      const name = sanitizeDiscordText(s.name, 60);
+      const sym = sanitizeDiscordText(s.symbol, 20).toUpperCase();
+      return name && sym ? `**${name} (${sym})**` : null;
+    })
+    .filter(Boolean);
   if (named.length === 0) return '';
   if (named.length === 1) return `Did you mean ${named[0]}?`;
   return `Did you mean ${named.slice(0, -1).join(', ')} or ${named[named.length - 1]}?`;

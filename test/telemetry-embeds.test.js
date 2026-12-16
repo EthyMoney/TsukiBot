@@ -72,8 +72,8 @@ function makePool(overrides = {}) {
     'AS never_run': [{ jobs: '9', guilds: '6', users: '7', never_run: '1', stale: '1', oldest_run: ago(9000), latest_run: ago(12) }],
     'GROUP BY command ORDER BY jobs DESC': [{ command: 'hmap', jobs: '4', guilds: '4' }, { command: 'fg', jobs: '3', guilds: '2' }],
     'GROUP BY interval_minutes': [{ interval_minutes: 60, jobs: '5' }, { interval_minutes: 1440, jobs: '4' }],
-    'CARDINALITY(coins)': [{ users: '34', entries: '210', max_size: '22', coins: '61' }],
-    'GROUP BY UPPER(c)': [{ coin: 'BTC', users: '29' }, { coin: 'ETH', users: '24' }],
+    'GROUP BY UPPER(symbol)': [{ coin: 'BTC', users: '29' }, { coin: 'ETH', users: '24' }],
+    'FROM tsukibot.watch_assets': [{ users: '34', entries: '210', max_size: '22', coins: '61' }],
     'AS alerts_created': [{
       alerts_created: '15', alerts_removed: '3', alert_users: '11', alerts_fired: '9', alerts_dm: '7', alerts_channel: '1', alerts_failed: '1',
       portfolio_uses: '60', portfolio_users: '14', portfolio_sets: '22', schedules_created: '2', schedules_deleted: '1',
@@ -103,7 +103,7 @@ function makePool(overrides = {}) {
       { user_id: '1', username: 'ethy', events: '820', distinct_commands: '14', active_days: '26', favorite_command: 'price', first_seen: ago(90000), last_seen: ago(4) },
       { user_id: '2', username: 'someone', events: '310', distinct_commands: '6', active_days: '9', favorite_command: 'cg', first_seen: ago(40000), last_seen: ago(900) }
     ],
-    'MAX(guild_name)': [
+    'ARRAY_AGG(guild_name': [
       { guild_id: '10', guild_name: 'Crypto Server', events: '4100', users: '61', favorite_command: 'price', last_used: ago(7) }
     ],
     'UNNEST(coins)': [
@@ -126,7 +126,7 @@ function makePool(overrides = {}) {
       { command: 'hmap', error_kind: '50013', occurrences: '11', users_affected: '4', last_seen: ago(30) }
     ],
     'AS samples': [{ command: 'hmap', samples: '120', avg_ms: '4200', p95_ms: '9000', max_ms: '15000' }],
-    'WITH firsts AS': [
+    'WITH window_users AS': [
       { day: ago(2880), active_users: '30', new_users: '5', returning_users: '25' },
       { day: ago(1440), active_users: '35', new_users: '3', returning_users: '32' }
     ],
@@ -177,7 +177,7 @@ function emptyPool() {
       if (text.includes('AS max_per_user')) return { rows: [{ total: '0', users: '0', coins: '0', above: '0', below: '0', with_expiry: '0', expiring_7d: '0', oldest: null, newest: null, max_per_user: null }] };
       if (text.includes('AS max_holdings')) return { rows: [{ users: '0', holdings: '0', coins: '0', max_holdings: null }] };
       if (text.includes('AS never_run')) return { rows: [{ jobs: '0', guilds: '0', users: '0', never_run: '0', stale: '0', oldest_run: null, latest_run: null }] };
-      if (text.includes('CARDINALITY(coins)')) return { rows: [{ users: '0', entries: '0', max_size: '0', coins: '0' }] };
+      if (text.includes('FROM tsukibot.watch_assets') && text.includes('AS max_size')) return { rows: [{ users: '0', entries: '0', max_size: '0', coins: '0' }] };
       if (text.includes('AS alerts_created')) return { rows: [{ alerts_created: '0', alerts_removed: '0', alert_users: '0', alerts_fired: '0', alerts_dm: '0', alerts_channel: '0', alerts_failed: '0', portfolio_uses: '0', portfolio_users: '0', portfolio_sets: '0', schedules_created: '0', schedules_deleted: '0', posts_run: '0', posts_failed: '0', watchlist_uses: '0', watchlist_users: '0' }] };
       return { rows: [] };
     }

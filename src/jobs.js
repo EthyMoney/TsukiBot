@@ -15,17 +15,23 @@
 // at commit or rollback, so we don't have to remember to unlock a pooled connection ourselves.
 async function transaction(pool, scope, operation) {
   const db = await pool.connect();
+  let releaseErr;
   try {
     await db.query('BEGIN');
+    await db.query("SET LOCAL lock_timeout = '10s'");
     await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [scope]);
     const result = await operation(db);
     await db.query('COMMIT');
     return result;
   } catch (error) {
-    await db.query('ROLLBACK').catch(() => {});
+    try {
+      await db.query('ROLLBACK');
+    } catch (rollbackErr) {
+      releaseErr = rollbackErr;
+    }
     throw error;
   } finally {
-    db.release();
+    db.release(releaseErr);
   }
 }
 
@@ -46,6 +52,7 @@ async function reserveAlertRequest(db, limit) {
 // Only the worker that actually changed the alert gets a row back from RETURNING. The saved
 // payload has everything needed for a retry, even after the original one-time alert is gone.
 async function trigger(db, alert, price, observed = Date.now()) {
+  const when = Number.isFinite(observed) ? observed : Date.now();
   const action = alert.recurring
     ? 'UPDATE tsukibot.pricealerts SET armed=false, last_transition=$3'
     : 'DELETE FROM tsukibot.pricealerts';
@@ -58,18 +65,19 @@ async function trigger(db, alert, price, observed = Date.now()) {
   ) INSERT INTO tsukibot.deliveries(kind,user_id,payload)
     SELECT 'alert', user_id, jsonb_build_object('id',alert_id,'coin',coin_id,'symbol',symbol,
       'name',coin_name,'target',target_price,'direction',direction,'price',$2::numeric) FROM fired`,
-    [alert.alert_id, price, new Date(observed)]
+    [alert.alert_id, price, new Date(when)]
   );
 }
 
 // The price has to cross back before we can fire again. Compare the quote's timestamp with
 // the last crossing so a slow response can't re-arm an alert using yesterday's price.
 async function rearm(db, alert, observed) {
+  const when = Number.isFinite(observed) ? observed : Date.now();
   return db.query(
     `UPDATE tsukibot.pricealerts SET armed=true, last_transition=$2
      WHERE alert_id=$1 AND recurring AND NOT armed AND (snooze_until IS NULL OR snooze_until <= NOW())
      AND (last_transition IS NULL OR last_transition < $2::timestamptz)`,
-    [alert.alert_id, new Date(observed)]
+    [alert.alert_id, new Date(when)]
   );
 }
 
@@ -110,18 +118,22 @@ async function finish(db, task, state) {
   const result = await db.query(
     `UPDATE tsukibot.deliveries SET state=$2, lease_until=NULL,
     delivered_at=CASE WHEN $2='sent' THEN NOW() ELSE NULL END,
-    retry_at=NOW()+LEAST(60,power(2,attempts-1))*INTERVAL '1 minute'
+    retry_at=NOW()+LEAST(60,power(2,LEAST(GREATEST(attempts-1,0),6)))*INTERVAL '1 minute'
     WHERE delivery_id=$1 AND attempts=$3 AND state='pending' RETURNING delivery_id`,
     [task.delivery_id, state, task.attempts]
   );
-  if (!result.rows.length || !task.job_id) return;
+  if (!result.rows.length) return false;
+  if (!task.job_id) return true;
   if (state === 'sent') {
     await db.query(
       `UPDATE tsukibot.scheduled_posts SET last_run=NOW(), next_due=CASE
-      WHEN local_time IS NOT NULL THEN
-        (((GREATEST(NOW(), next_due) AT TIME ZONE zone)::date +
-          CASE WHEN (GREATEST(NOW(), next_due) AT TIME ZONE zone)::time >= local_time THEN 1 ELSE 0 END
-          + local_time) AT TIME ZONE zone)
+      WHEN local_time IS NOT NULL AND zone IS NOT NULL THEN
+        GREATEST(
+          (((next_due AT TIME ZONE zone)::date + 1 + local_time) AT TIME ZONE zone),
+          (((NOW() AT TIME ZONE zone)::date +
+            CASE WHEN (NOW() AT TIME ZONE zone)::time >= local_time THEN 1 ELSE 0 END
+            + local_time) AT TIME ZONE zone)
+        )
       ELSE next_due + (interval_minutes * INTERVAL '1 minute') *
         GREATEST(1,FLOOR(EXTRACT(EPOCH FROM (NOW()-next_due + INTERVAL '30 seconds'))/(interval_minutes*60))::int+1)
       END WHERE job_id=$1`,
@@ -130,12 +142,28 @@ async function finish(db, task, state) {
   } else if (state === 'failed') {
     await db.query('UPDATE tsukibot.scheduled_posts SET paused=true WHERE job_id=$1', [task.job_id]);
   }
+  return true;
+}
+
+const DELIVERY_TIMEOUT_MS = 120000;
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Delivery timed out after ${ms}ms`);
+      err.code = 'DELIVERY_TIMEOUT';
+      reject(err);
+    }, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 // Limit each pass so a backlog can't keep the timer busy indefinitely. The send happens
 // outside the transaction. A crash after Discord accepts it can still lead to a retry,
 // so the caller uses the delivery ID to build the same Discord nonce on each attempt.
-async function deliver(pool, kind, send, record, notify) {
+async function deliver(pool, kind, send, record, notify, { timeoutMs = DELIVERY_TIMEOUT_MS } = {}) {
   for (let i = 0; i < 20; i++) {
     const task = await claim(pool, kind);
     if (!task) break;
@@ -147,42 +175,55 @@ async function deliver(pool, kind, send, record, notify) {
         [task.job_id, task.delivery_id]
       );
       post = result.rows[0];
-      if (!post) continue;
+      if (!post) {
+        // The job was paused, deleted, or rescheduled between claim and lock: release the lease cleanly.
+        await pool
+          .query(
+            `UPDATE tsukibot.deliveries SET lease_until=NULL, attempts=GREATEST(0, attempts-1)
+             WHERE delivery_id=$1 AND attempts=$2 AND state='pending'`,
+            [task.delivery_id, task.attempts]
+          )
+          .catch(() => {});
+        continue;
+      }
     }
     const started = Date.now();
     let error;
+    let hbPending = Promise.resolve();
     const heartbeat = setInterval(() => {
-      pool
+      hbPending = pool
         .query(
           `UPDATE tsukibot.deliveries SET lease_until=NOW()+INTERVAL '5 minutes'
-        WHERE delivery_id=$1 AND attempts=$2 AND state='pending'`,
+           WHERE delivery_id=$1 AND attempts=$2 AND state='pending' AND lease_until IS NOT NULL`,
           [task.delivery_id, task.attempts]
         )
         .catch(() => {});
     }, 60000);
+    if (typeof heartbeat.unref === 'function') heartbeat.unref();
     try {
-      await send(task, post);
+      await withTimeout(Promise.resolve().then(() => send(task, post)), timeoutMs);
     } catch (err) {
       error = err;
     } finally {
       clearInterval(heartbeat);
+      await hbPending;
     }
     // Closed DMs (50007), Unknown Channel, Missing Access and Missing Permissions need
     // someone to intervene. Keep failed DMs private and pause an unreachable scheduled post.
     const permanent = error && (task.attempts >= 5 || [50007, 10003, 50001, 50013].includes(error.code));
     const state = !error ? 'sent' : permanent ? 'failed' : 'pending';
-    await transaction(pool, 'delivery:' + task.delivery_id, (db) => finish(db, task, state));
+    const finalized = await transaction(pool, 'delivery:' + task.delivery_id, (db) => finish(db, task, state));
     record(kind === 'post' ? 'scheduled-post' : 'alert-fired', {
       userId: task.user_id,
       guildId: post?.guild_id,
       channelId: post?.channel_id,
-      subcommand: post?.command || task.payload.direction,
+      subcommand: post?.command || task.payload?.direction,
       params: post ? { job_id: String(post.job_id), state } : { delivery: error ? 'failed' : 'dm', state },
       durationMs: Date.now() - started,
       outcome: error ? 'error' : 'ok',
       error
     });
-    if (permanent && post) await notify(post).catch(() => {});
+    if (finalized && permanent && post && typeof notify === 'function') await notify(post).catch(() => {});
   }
 }
 

@@ -59,7 +59,18 @@
   };
 
   let renderSeq = 0;
+  let detailSeq = 0;
   let autoTimer = null;
+
+  function isValidTz(tz) {
+    if (typeof tz !== 'string' || !tz.trim()) return false;
+    try {
+      new Intl.DateTimeFormat(undefined, { timeZone: tz.trim() });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   /* ======================================================================
    *  Persistence (localStorage is a convenience, never a requirement)
@@ -74,7 +85,7 @@
       const saved = JSON.parse(raw);
       if (!saved || typeof saved !== 'object') return;
       if (Number.isFinite(Number(saved.days))) state.days = clampDays(saved.days);
-      if (typeof saved.tz === 'string' && saved.tz) state.tz = saved.tz;
+      if (typeof saved.tz === 'string' && isValidTz(saved.tz)) state.tz = saved.tz.trim();
       if (typeof saved.tab === 'string') state.tab = saved.tab;
       state.autoRefresh = !!saved.autoRefresh;
       state.compare = !!saved.compare;
@@ -418,8 +429,9 @@
   }
   function barCell(value, max, text, color) {
     const pct = max > 0 ? Math.max(0, Math.min(100, value / max * 100)) : 0;
+    const width = pct > 0 ? Math.max(2, pct * 1.2) : 0;
     return h('div', { class: 'bar-cell' },
-      h('span', { class: 'bar ' + (color || ''), style: { width: Math.max(2, pct * 1.2) + 'px' } }),
+      h('span', { class: 'bar ' + (color || ''), style: { width: width + 'px' } }),
       h('span', { class: 'num' }, text));
   }
   function outcomeCell(v) {
@@ -500,15 +512,24 @@
       const tr = h('tr');
       for (const col of columns) {
         const active = sort.key === col.key;
+        const toggleSort = () => {
+          if (sort.key === col.key) sort = { key: col.key, dir: sort.dir === 'asc' ? 'desc' : 'asc' };
+          else sort = { key: col.key, dir: (col.type && col.type !== 'string') ? 'desc' : 'asc' };
+          tableSorts.set(opts.id, sort);
+          drawHead();
+          drawBody();
+        };
         tr.appendChild(h('th', {
           class: [isNumeric(col) ? 'num' : '', active ? 'sorted ' + sort.dir : ''].join(' ').trim() || null,
           title: col.title || ('Sort by ' + col.label),
-          onclick: () => {
-            if (sort.key === col.key) sort = { key: col.key, dir: sort.dir === 'asc' ? 'desc' : 'asc' };
-            else sort = { key: col.key, dir: (col.type && col.type !== 'string') ? 'desc' : 'asc' };
-            tableSorts.set(opts.id, sort);
-            drawHead();
-            drawBody();
+          tabindex: '0',
+          'aria-sort': active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none',
+          onclick: toggleSort,
+          onkeydown: (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              toggleSort();
+            }
           }
         }, col.label, h('span', { class: 'sort-ind' }, active ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : '')));
       }
@@ -520,7 +541,16 @@
         const selected = opts.isSelected ? opts.isSelected(row) : false;
         const tr = h('tr', {
           class: [opts.onRowClick ? 'clickable' : '', selected ? 'selected' : ''].join(' ').trim() || null,
-          onclick: opts.onRowClick ? () => opts.onRowClick(row) : null
+          tabindex: opts.onRowClick ? '0' : null,
+          onclick: opts.onRowClick ? () => opts.onRowClick(row) : null,
+          onkeydown: opts.onRowClick
+            ? (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                opts.onRowClick(row);
+              }
+            }
+            : null
         });
         for (const col of columns) {
           const td = h('td', { class: [isNumeric(col) ? 'num' : '', col.className || ''].join(' ').trim() || null });
@@ -543,6 +573,13 @@
 
   const charts = new Map(); // canvas id -> Chart
 
+  function destroyChart(id) {
+    const prev = charts.get(id);
+    if (prev) {
+      try { prev.destroy(); } catch { /* ignore */ }
+      charts.delete(id);
+    }
+  }
   function destroyCharts() {
     for (const chart of charts.values()) {
       try { chart.destroy(); } catch { /* already gone */ }
@@ -662,9 +699,11 @@
    * ====================================================================== */
 
   async function renderOverview(root, seq) {
-    const fetchDays = state.compare ? Math.min(MAX_DAYS, state.days * 2) : state.days;
+    const canCompare = state.days <= Math.floor(MAX_DAYS / 2);
+    const compareActive = state.compare && canCompare;
+    const fetchDays = compareActive ? state.days * 2 : state.days;
     const [ov, daily] = await Promise.all([
-      api('/api/usage/overview', { days: state.days }),
+      api('/api/usage/overview', { days: state.days, tz: state.tz }),
       api('/api/usage/daily', { days: fetchDays, tz: state.tz })
     ]);
     if (stale(seq)) return;
@@ -674,6 +713,7 @@
     const cmp = ov.comparison || {};
     const writer = ov.writer;
     const storage = ov.storage || {};
+    const userEvents = Math.max(0, n0(o.events) - n0(o.system_events));
 
     // KPI tiles
     root.appendChild(h('div', { class: 'tiles' },
@@ -688,7 +728,7 @@
         fmtInt(o.errors) + ' errors'),
       tile('p50 latency', fmtMs(o.p50_ms), null, 'slash commands only; avg ' + fmtMs(o.avg_ms)),
       tile('p95 latency', fmtMs(o.p95_ms), delta(cmp.p95_ms, cmp.prior_p95_ms, { invert: true })),
-      tile('DM share', fmtPct(o.dm_events, o.events), null, fmtInt(o.dm_events) + ' events in DMs'),
+      tile('DM share', fmtPct(o.dm_events, userEvents), null, fmtInt(o.dm_events) + ' events in DMs'),
       tile('Lifetime events', fmtCompact(o.lifetimeEvents), null, fmtInt(o.lifetimeEvents) + ' rows recorded'),
       tile('Tracking since', o.trackingSince ? fmtDate(o.trackingSince) : '–', null,
         o.trackingSince ? fmtRelative(o.trackingSince) : 'no events yet'),
@@ -724,14 +764,14 @@
     let keys;
     let current;
     let prior = null;
-    if (state.compare) {
-      const allKeys = dayRange(2 * N + 1, todayKey());
+    if (compareActive) {
+      const allKeys = dayRange(2 * N, todayKey());
       const filled = fillSeries(rows, allKeys, ['events', 'users', 'errors']);
       const first = firstDayKey(rows);
       const f = first ? Math.max(0, allKeys.findIndex((k) => k >= first)) : 0;
       const cut = Math.max(0, f - N);
       current = filled.slice(N + cut);
-      prior = filled.slice(cut, N + 1);
+      prior = filled.slice(cut, N);
       keys = current.map((r) => r.day);
     } else {
       keys = windowKeys(N, rows);
@@ -739,14 +779,17 @@
     }
     const labels = dayLabels(keys);
 
-    const compareBox = h('label', { class: 'control toggle', title: 'Overlay the previous period of the same length as a dashed line' },
-      h('input', {
-        type: 'checkbox', checked: state.compare, onchange: (ev) => {
-          state.compare = !!ev.target.checked;
-          saveState();
-          refresh();
-        }
-      }), h('span', null, 'compare previous period'));
+    const compareBox = h('label', {
+      class: 'control toggle',
+      title: canCompare ? 'Overlay the previous period of the same length as a dashed line' : 'Period comparison requires a window of ' + Math.floor(MAX_DAYS / 2) + ' days or less'
+    },
+    h('input', {
+      type: 'checkbox', checked: compareActive, disabled: !canCompare, onchange: (ev) => {
+        state.compare = !!ev.target.checked;
+        saveState();
+        refresh();
+      }
+    }), h('span', null, 'compare previous period'));
 
     root.appendChild(h('div', { class: 'grid-2' },
       panel(h('span', null, 'Events per day', h('span', { class: 'spacer' }), compareBox), chartBox('ov-events')),
@@ -858,6 +901,9 @@
 
   async function loadCommandDetail(host, name) {
     const mySeq = renderSeq;
+    const myDetailSeq = ++detailSeq;
+    destroyChart('cmd-subs');
+    destroyChart('cmd-cov');
     clear(host);
     host.appendChild(h('h3', null, '/' + name));
     host.appendChild(h('p', { class: 'muted' }, 'Loading…'));
@@ -865,13 +911,15 @@
     try {
       d = await api('/api/usage/command/' + encodeURIComponent(name), { days: state.days, limit: 100 });
     } catch (err) {
-      if (stale(mySeq)) return;
+      if (stale(mySeq) || myDetailSeq !== detailSeq) return;
       clear(host);
       host.appendChild(h('h3', null, '/' + name));
       host.appendChild(h('div', { class: 'banner' }, err.message));
       return;
     }
-    if (stale(mySeq)) return;
+    if (stale(mySeq) || myDetailSeq !== detailSeq) return;
+    destroyChart('cmd-subs');
+    destroyChart('cmd-cov');
     clear(host);
     host.appendChild(h('h3', null, '/' + name, ' ', mutedText(windowLabel())));
 
@@ -944,7 +992,7 @@
 
   async function renderUsers(root, seq) {
     const [u, g] = await Promise.all([
-      api('/api/usage/users', { days: state.days, limit: 500 }),
+      api('/api/usage/users', { days: state.days, limit: 500, tz: state.tz }),
       api('/api/usage/guilds', { days: state.days, limit: 500 })
     ]);
     if (stale(seq)) return;
@@ -1124,7 +1172,7 @@
   }
 
   async function renderFeatures(root, seq) {
-    const d = await api('/api/usage/features', { days: state.days, limit: 20 });
+    const d = await api('/api/usage/features', { days: state.days, limit: 20, tz: state.tz });
     if (stale(seq)) return;
     clear(root);
 
@@ -1468,8 +1516,7 @@
         emptyText: 'No errors in this window. Nice.',
         onRowClick: (r) => pivotToEvents({
           command: r.command || '',
-          error_kind: r.error_kind && r.error_kind !== 'unknown' ? r.error_kind : '',
-          outcome: 'error'
+          error_kind: r.error_kind && r.error_kind !== 'unknown' ? r.error_kind : ''
         }),
         columns: [
           { key: 'command', label: 'Command', format: (v) => (v ? '/' + v : '–') },
@@ -1591,9 +1638,11 @@
     const monthToDate = d.monthToDate || [];
     const byDayEndpoint = d.byDayEndpoint || [];
 
-    // Month geometry, in the selected timezone.
-    const today = todayKey();
-    const [y, mo, dom] = today.split('-').map(Number);
+    // Month geometry in UTC, matching CoinGecko's monthly reset and Postgres UTC bucketing.
+    const nowUtc = new Date();
+    const y = nowUtc.getUTCFullYear();
+    const mo = nowUtc.getUTCMonth() + 1;
+    const dom = nowUtc.getUTCDate();
     const dim = new Date(Date.UTC(y, mo, 0)).getUTCDate();
     const dailyCredits = new Array(dim).fill(0);
     for (const r of monthToDate) {
@@ -1613,7 +1662,7 @@
     const monthSpent = n0(cmp.month_to_date) || n0(totals.calls_month) || spent;
     const remainingDays = dim - dom;
     let trailing = dailyCredits.slice(Math.max(0, dom - 8), Math.max(0, dom - 1));
-    if (!trailing.length) trailing = [dailyCredits[dom - 1]];
+    if (!trailing.length) trailing = [n0(totals.calls_24h) || dailyCredits[dom - 1]];
     const rate = mean(trailing);
     const sd = stddev(trailing);
     const projectedEnd = spent + rate * remainingDays;
@@ -1658,9 +1707,11 @@
     const samePoint = n0(cmp.prior_month_same_point);
     const priorTotal = n0(cmp.prior_month_total);
     const cmpDelta = samePoint ? ((mtd - samePoint) / samePoint * 100) : null;
-    const runsOutText = runsOutDay
-      ? ' At this pace the budget runs out around ' + MONTHS[mo - 1] + ' ' + runsOutDay + '.'
-      : ' At this pace the month ends at ' + fmtPctValue(budget ? projectedEnd / budget * 100 : null, 0) + ' of budget.';
+    const runsOutText = monthSpent >= budget
+      ? ' Already over budget.'
+      : runsOutDay
+        ? ' At this pace the budget runs out around ' + MONTHS[mo - 1] + ' ' + runsOutDay + ' (UTC).'
+        : ' At this pace the month ends at ' + fmtPctValue(budget ? projectedEnd / budget * 100 : null, 0) + ' of budget.';
     root.appendChild(h('div', { class: 'row' },
       h('span', { class: 'chip ' + (budgetPct !== null && budgetPct >= 90 ? 'bad' : budgetPct !== null && budgetPct >= 70 ? 'warn' : 'ok') },
         fmtInt(mtd) + ' this month vs ' + fmtInt(samePoint) + ' at this point last month'
@@ -1824,7 +1875,7 @@
       field('User ID', 'user', { placeholder: '1234567890', className: 'wide' }),
       field('Guild ID', 'guild', { placeholder: '1234567890', className: 'wide' }),
       field('Coin', 'coin', { placeholder: 'BTC', className: 'narrow' }),
-      field('Outcome', 'outcome', { options: ['ok', 'error', 'ratelimited', 'timeout', 'cancelled', 'noop'] }),
+      field('Outcome', 'outcome', { options: ['ok', 'error', 'expired', 'ratelimited', 'timeout', 'cancelled', 'noop'] }),
       field('Error kind', 'error_kind', { placeholder: 'e.g. cg-not-found' }),
       field('Type', 'type', { options: ['command', 'autocomplete', 'button', 'system'] }),
       field('Limit', 'limit', { type: 'number', min: 1, max: 500, className: 'narrow' }),
@@ -1840,8 +1891,9 @@
     root.appendChild(panel('Raw events (' + windowLabel() + ')', filterBar));
     root.appendChild(panel(null, tableHost));
 
+    const effLimit = Math.min(500, Math.max(1, Math.round(Number(f.limit)) || 200));
     const data = await api('/api/usage/events', {
-      days: state.days, limit: f.limit,
+      days: state.days, limit: effLimit,
       command: f.command, user: f.user, guild: f.guild, coin: f.coin,
       outcome: f.outcome, error_kind: f.error_kind, type: f.type
     });
@@ -1851,7 +1903,7 @@
     const events = data.events || [];
     const active = Object.entries(f).filter(([k, v]) => k !== 'limit' && v !== '' && v !== null && v !== undefined);
     tableHost.appendChild(h('p', { class: 'panel-sub' },
-      fmtInt(events.length) + ' event' + (events.length === 1 ? '' : 's') + (events.length >= n0(f.limit) ? ' (limit reached; narrow the filters or raise the limit)' : ''),
+      fmtInt(events.length) + ' event' + (events.length === 1 ? '' : 's') + (events.length >= effLimit ? ' (limit reached; narrow the filters or raise the limit)' : ''),
       active.length ? ' · filters: ' + active.map(([k, v]) => k + '=' + v).join(', ') : ''));
     tableHost.appendChild(renderTable({
       id: 'events',
@@ -1993,6 +2045,9 @@
     stopAutoRefresh();
     autoTimer = window.setInterval(() => {
       if (document.hidden) return;
+      const focused = document.activeElement;
+      const view = $('view');
+      if (focused && view && view.contains(focused) && /^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName)) return;
       refresh();
     }, AUTO_REFRESH_MS);
   }
@@ -2036,9 +2091,14 @@
       if (id && id !== state.tab && TABS.some((t) => t.id === id)) switchTab(id);
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.autoRefresh) refresh();
+      if (!document.hidden) {
+        updateStamp();
+        if (state.autoRefresh) refresh();
+      }
     });
-    window.setInterval(updateStamp, 15000);
+    window.setInterval(() => {
+      if (!document.hidden) updateStamp();
+    }, 15000);
   }
 
   async function loadMeta() {

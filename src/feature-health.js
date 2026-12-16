@@ -29,6 +29,7 @@
 'use strict';
 
 const { EmbedBuilder } = require('discord.js');
+const { redactSecrets } = require('./error-log');
 
 const COLOR_CRITICAL = '#ff5a76';
 const COLOR_RECOVERED = '#3ddc84';
@@ -39,16 +40,31 @@ const DEFAULTS = {
   realertHours: 6
 };
 
+function positiveNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function sanitizeDetail(detail, secrets) {
+  const raw = detail instanceof Error ? (detail.stack || detail.message) : String(detail);
+  return redactSecrets(raw, secrets).replace(/```/g, '`\u200b``');
+}
+
 /**
  * @param {object} deps
  * @param {(payload: object) => Promise<any>} deps.send   DMs the owner(s)
  * @param {(msg: string) => void} [deps.log]
  * @param {(msg: string) => void} [deps.logError]         should land in the error log, so the daily summary sees it
  * @param {() => number} [deps.now]
+ * @param {() => string[]} [deps.getSecrets]
  * @param {Partial<typeof DEFAULTS>} [deps.config]
  */
-function createFeatureHealth({ send, log = () => {}, logError = () => {}, now = Date.now, config = {} }) {
-  const cfg = { ...DEFAULTS, ...config };
+function createFeatureHealth({ send, log = () => {}, logError = () => {}, now = Date.now, getSecrets = () => [], config = {} }) {
+  const cfg = {
+    failuresToAlert: positiveNumber(config.failuresToAlert, DEFAULTS.failuresToAlert),
+    softFailuresToAlert: positiveNumber(config.softFailuresToAlert, DEFAULTS.softFailuresToAlert),
+    realertHours: positiveNumber(config.realertHours, DEFAULTS.realertHours)
+  };
   const state = new Map(); // feature -> { hard, soft, total, lastDetail, alertedAt, firstFailureAt }
 
   const get = (feature) => {
@@ -58,14 +74,17 @@ function createFeatureHealth({ send, log = () => {}, logError = () => {}, now = 
     return state.get(feature);
   };
 
-  const deliver = (payload, what) => Promise.resolve()
+  const deliver = (payload, what, onFail) => Promise.resolve()
     .then(() => send(payload))
-    .catch(err => logError(`Feature health: could not send ${what}: ` + (err && err.message ? err.message : err)));
+    .catch(err => {
+      if (typeof onFail === 'function') onFail();
+      logError(`Feature health: could not send ${what}: ` + (err && err.message ? err.message : err));
+    });
 
   function alertEmbed(feature, s, selfTest) {
     const since = s.firstFailureAt ? `<t:${Math.floor(s.firstFailureAt / 1000)}:R>` : 'recently';
     return new EmbedBuilder()
-      .setTitle(`⚠️ ${feature} is failing`)
+      .setTitle(`⚠️ ${String(feature).slice(0, 230)} is failing`)
       .setColor(COLOR_CRITICAL)
       .setDescription(
         (selfTest
@@ -89,17 +108,25 @@ function createFeatureHealth({ send, log = () => {}, logError = () => {}, now = 
     if (s.total === 0) s.firstFailureAt = at;
     s.total++;
     if (soft) s.soft++; else s.hard++;
-    if (detail !== undefined && detail !== null) s.lastDetail = detail instanceof Error ? (detail.stack || detail.message) : String(detail);
+    if (detail !== undefined && detail !== null) {
+      let secrets;
+      try { secrets = getSecrets() || []; } catch { secrets = []; }
+      s.lastDetail = sanitizeDetail(detail, secrets);
+    }
 
     const tripped = selfTest || s.hard >= cfg.failuresToAlert || s.total >= cfg.softFailuresToAlert;
     const due = s.alertedAt === null || at - s.alertedAt >= cfg.realertHours * 3600 * 1000;
     if (!tripped || !due) return false;
 
+    const prevAlertedAt = s.alertedAt;
     s.alertedAt = at;
     // One line in the error log as well, so the daily error summary carries it too.
     logError(`FEATURE FAILING: ${feature}: ${s.total} consecutive failure(s)${selfTest ? ' (self-test)' : ''}; last: ` +
       String(s.lastDetail || 'no detail').split('\n')[0]);
-    deliver({ embeds: [alertEmbed(feature, s, selfTest)] }, `the ${feature} alert`);
+    deliver({ embeds: [alertEmbed(feature, s, selfTest)] }, `the ${feature} alert`, () => {
+      // Delivery failed: restore alertedAt so the next failure can alert and a recovery won't fire phantom DMs.
+      if (state.get(feature) === s && s.alertedAt === at) s.alertedAt = prevAlertedAt;
+    });
     return true;
   }
 
@@ -119,7 +146,7 @@ function createFeatureHealth({ send, log = () => {}, logError = () => {}, now = 
     log(`Feature health: ${feature} recovered after ${failures} failure(s).`);
     deliver({
       embeds: [new EmbedBuilder()
-        .setTitle(`✅ ${feature} is working again`)
+        .setTitle(`✅ ${String(feature).slice(0, 220)} is working again`)
         .setColor(COLOR_RECOVERED)
         .setDescription(`It failed ${failures} time${failures === 1 ? '' : 's'} in a row` +
           (since ? `, starting <t:${Math.floor(since / 1000)}:R>` : '') + '; the latest request succeeded.')]
