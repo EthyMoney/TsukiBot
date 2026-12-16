@@ -35,6 +35,7 @@ const AUTOCOMPLETE_SETTLE_MS = 3000; // how long a search must be idle before it
 const MAX_PARAM_CHARS = 300;         // free-text options (translate, tag) get truncated to this
 
 let pool = null;
+let symbolForId;
 let log = () => { };
 let logError = () => { };
 let buffer = [];
@@ -49,11 +50,13 @@ let warnedAboutFailure = false;
  * telemetry unconfigured.
  * @param {object} options
  * @param {object} options.dbPool a pg.Pool
+ * @param {(id: string) => string|undefined} [options.symbolForId] local asset index lookup
  * @param {(msg: string) => void} [options.info]
  * @param {(msg: string) => void} [options.error]
  */
-function init({ dbPool, info, error } = {}) {
+function init({ dbPool, symbolForId: lookup, info, error } = {}) {
   pool = dbPool || null;
+  symbolForId = lookup;
   log = info || (() => { });
   logError = error || (() => { });
 
@@ -123,6 +126,8 @@ async function ensureTelemetryTable() {
 // Options whose value names a coin. /convert's from and to are included because
 // a conversion is a genuine expression of interest in both sides.
 const COIN_OPTION_NAMES = new Set(['coin', 'coins', 'coin1', 'coin2', 'from', 'to']);
+const ASSET_COMMANDS = new Set(['ath', 'mc', 'info', 'compare', 'why', 'cg']);
+const SYMBOL = /^[a-z0-9.]{1,20}$/i;
 
 // Quote currencies stripped off a trading pair so "BTCUSDT" counts as BTC.
 const QUOTE_SUFFIXES = ['USDT', 'USDC', 'BUSD', 'TUSD', 'PERP', 'USD', 'BTC', 'ETH', 'EUR', 'GBP'];
@@ -210,7 +215,9 @@ function extractCoins(command, params) {
     if (COIN_OPTION_NAMES.has(name)) {
       // "btc eth,ada" is a valid multi-coin value on /cg and friends.
       for (const piece of value.split(/[\s,]+/)) {
-        const coin = normalizeCoinToken(piece);
+        // These commands take individual assets. Treating WBTC or WETH as a pair
+        // would strip the quote suffix and report both as the same coin, "W".
+        const coin = ASSET_COMMANDS.has(command) && SYMBOL.test(piece) ? piece.toUpperCase() : normalizeCoinToken(piece);
         if (coin) found.push(coin);
       }
       continue;
@@ -420,10 +427,24 @@ function recordCommand(interaction, result = {}) {
     // Never persist free text or the contents of a private command.
     const params = {};
     if (command === 'price' && raw.exchange) params.exchange = raw.exchange;
-    if (['price', 'funding', 'ath', 'mc', 'info', 'compare', 'why', 'cg'].includes(command)) {
+    if (ASSET_COMMANDS.has(command) || command === 'price' || command === 'funding') {
       for (const key of ['coin', 'coin1', 'coin2', 'coins', 'vs']) {
-        const symbols = String(raw[key] || '').split(/\s+/).filter(v => /^[a-z0-9]{1,10}$/i.test(v));
-        if (symbols.length) params[key] = symbols.slice(0, 25).join(' ');
+        if (!raw[key]) continue;
+        const value = String(raw[key]).trim();
+        const inputs = key === 'coins' ? value.split(/[\s,]+/) : [value];
+        const symbols = [];
+        for (const input of inputs) {
+          // Only a known ID can contribute a symbol. Never save the ID or fall back
+          // to treating part of an unknown ID as a user-supplied ticker.
+          if (ASSET_COMMANDS.has(command) && /^id:/i.test(input)) {
+            const symbol = symbolForId?.(input.slice(3).toLowerCase());
+            if (typeof symbol === 'string' && SYMBOL.test(symbol)) symbols.push(symbol);
+          } else if (/^[a-z0-9]{1,10}$/i.test(input)) {
+            symbols.push(input);
+          }
+          if (symbols.length === 25) break;
+        }
+        if (symbols.length) params[key] = symbols.join(' ');
       }
     }
     record({

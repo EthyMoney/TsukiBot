@@ -176,6 +176,8 @@ dbPool.on('error', (err) => {
 // low volume (one batched INSERT every few seconds) and the read side runs only when an admin asks.
 telemetry.init({
   dbPool,
+  // The index can change after a refresh. Resolve picker IDs against the current list.
+  symbolForId: id => assets().byId.get(id)?.symbol,
   info: (msg) => console.log(pc.green(msg)),
   error: (msg) => console.log(pc.red(msg))
 });
