@@ -74,7 +74,7 @@
             "creditBudget": "monthly CoinGecko credits on your plan. 10000 is a demo key",
             "retentionDays": "positive whole number of days to keep usage events. null disables pruning",
             "recipients": "user IDs that receive the digest, watchdog and error summary DMs. Empty sends to the application owner",
-            "dashboard": "loopback web dashboard. publicUrl is the address you open it at when behind a TLS proxy. tokenTtlHours is session life, 1-720",
+            "dashboard": "loopback web dashboard. publicUrl is the address you open it at when behind a TLS proxy. tokenTtlHours is session life, 1-720. allowLan true serves plain HTTP on your network when host is the machine's private LAN address such as 192.168.1.50 (never 0.0.0.0)",
             "digest": "weekly DM. dayOfWeek 0 = Sunday to 6 = Saturday, hour 0-23, in the given timezone",
             "watchdog": "periodic health checks. intervalMinutes 5-60",
             "errorSummary": "daily DM of the last 24 hours of failures, at hour 0-23 in the given timezone"
@@ -92,7 +92,7 @@
         "creditBudget": 10000,
         "retentionDays": null,
         "recipients": [],
-        "dashboard": { "enabled": true, "host": "127.0.0.1", "port": 8090, "publicUrl": "", "tokenTtlHours": 12 },
+        "dashboard": { "enabled": true, "host": "127.0.0.1", "port": 8090, "publicUrl": "", "tokenTtlHours": 12, "allowLan": false },
         "digest": { "enabled": true, "dayOfWeek": 1, "hour": 9, "timezone": "UTC" },
         "watchdog": { "enabled": true, "intervalMinutes": 30 },
         "errorSummary": { "enabled": true, "hour": 8, "timezone": "UTC" }

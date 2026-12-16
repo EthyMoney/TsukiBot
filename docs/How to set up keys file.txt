@@ -210,6 +210,12 @@ Monday digest to the application owner without any configuration.
                   tunnel with a single-use code valid up to five minutes.
                   tokenTtlHours controls session life. Use /usage revoke
                   to end sessions. For a trusted TLS proxy see docs/testing.md.
+                  To reach it from other devices on your own network without a
+                  proxy, set "host" to the bot machine's private LAN address
+                  (for example "192.168.1.50", not "0.0.0.0") and add
+                  "allowLan": true. This serves plain HTTP, so anyone on that
+                  network can reach the sign-in page and observe its traffic.
+                  Also TSUKIBOT_DASHBOARD_ALLOW_LAN.
 "retentionDays" -> optional positive integer. Daily usage event pruning is
                    disabled when omitted. Review old logs and exports separately.
 "digest"       -> the weekly DM. dayOfWeek 0 = Sunday .. 6 = Saturday, hour 0-23,

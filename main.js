@@ -263,7 +263,9 @@ function resolveUsageConfig(source) {
       host: String(env.TSUKIBOT_DASHBOARD_HOST || dashboard.host || '127.0.0.1'),
       port: int(env.TSUKIBOT_DASHBOARD_PORT || dashboard.port, 8090, 1, 65535),
       publicUrl: String(env.TSUKIBOT_DASHBOARD_URL || dashboard.publicUrl || '').replace(/\/+$/, ''),
-      tokenTtlHours: int(dashboard.tokenTtlHours, 12, 1, 24 * 30)
+      tokenTtlHours: int(dashboard.tokenTtlHours, 12, 1, 24 * 30),
+      // Explicit opt-in to serve plain HTTP on a private LAN address. Off by default.
+      allowLan: bool(env.TSUKIBOT_DASHBOARD_ALLOW_LAN, dashboard.allowLan === true)
     },
     digest: {
       enabled: bool(env.TSUKIBOT_DIGEST_ENABLED, digest.enabled !== false),
@@ -3075,14 +3077,21 @@ client.once('clientReady', async () => {
   const dash = usageConfig.dashboard;
   const local = ['127.0.0.1','::1','localhost'].includes(dash.host);
   const trustedProxy = process.env.TSUKIBOT_DASHBOARD_PROXY === 'true' && /^https:\/\//.test(dash.publicUrl);
+  // The one exception: the operator opted in to plain HTTP on a specific private IPv4 address.
+  // A wildcard bind (0.0.0.0) never qualifies, so the dashboard cannot land on a public interface.
+  const privateLan = /^(10\.\d{1,3}|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}$/.test(dash.host);
+  const lanOptIn = dash.allowLan && privateLan && !dash.publicUrl;
   if (dash.enabled) {
-    if ((local || trustedProxy) && (!dash.publicUrl || /^https:\/\//.test(dash.publicUrl))) {
+    if (lanOptIn) {
+      console.warn(pc.yellow(`Usage dashboard is serving plain HTTP on the LAN at ${dash.host} (allowLan). Anyone on that network can reach the sign-in page and observe its traffic.`));
+    }
+    if (lanOptIn || ((local || trustedProxy) && (!dash.publicUrl || /^https:\/\//.test(dash.publicUrl)))) {
       usageDashboard.start({ host: usageConfig.dashboard.host, port: usageConfig.dashboard.port })
         .then(() => console.log(pc.green('Usage dashboard listening at ') + pc.cyan(usageDashboardUrl()) +
           pc.green(' (run /usage dashboard for a sign-in link)')))
         .catch(logStartupFailure('usage dashboard'));
     } else {
-      console.warn(pc.yellow('Usage dashboard was not started: non-loopback host or custom publicUrl requires an https:// publicUrl and TSUKIBOT_DASHBOARD_PROXY=true.'));
+      console.warn(pc.yellow('Usage dashboard was not started: non-loopback host or custom publicUrl requires an https:// publicUrl and TSUKIBOT_DASHBOARD_PROXY=true, or "allowLan": true with a specific private LAN address as host.'));
     }
   }
   if (!telemetryCharts.isAvailable()) {
