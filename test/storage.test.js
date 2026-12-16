@@ -226,4 +226,34 @@ test('storage and recovery with migrations applied twice', async (t) => {
       ('system','alert-fired','legacy','{"delivery":"failed"}')`);
     assert.deepEqual(await counts(), [4, 3, 1]);
   });
+
+  await t.test('abandoned searches group by command and option without exposing search text', async () => {
+    telemetry.init({ dbPool: db });
+    const search = (id, commandName, name) => telemetry.recordAutocomplete({
+      user: { id }, commandName, options: { getFocused: () => ({ name, value: 'private search' }) }
+    });
+    search('one', 'compare', 'coin1');
+    search('one', 'compare', 'coin2');
+    search('two', 'compare', 'coin1');
+    search('two', 'mc', 'coin');
+    search('three', 'compare', 'coin1');
+    await telemetry.shutdown();
+    const saved = await db.query('SELECT params FROM tsukibot.usage_events WHERE event_type=$1', ['autocomplete']);
+    assert.equal(saved.rows.length, 5);
+    for (const { params } of saved.rows) assert.deepEqual(Object.keys(params), ['option']);
+
+    // Search rows settle after the last keystroke. A fast submission can predate its search.
+    await db.query(`UPDATE tsukibot.usage_events SET occurred_at=NOW()-INTERVAL '5 minutes'
+      WHERE event_type='autocomplete'`);
+    await db.query(`INSERT INTO tsukibot.usage_events(event_type,command,user_id,occurred_at,params) VALUES
+      ('command','compare','three',NOW()-INTERVAL '305 seconds',NULL),
+      ('command','mc','two',NOW()-INTERVAL '275 seconds',NULL),
+      ('autocomplete','mc','one',NOW(),'{"option":"coin"}'),
+      ('autocomplete','compare','one',NOW()-INTERVAL '6 minutes','{"option":"coin1","query":"old private text"}')`);
+    const rows = await reports.getAbandonedSearches(1, 10);
+    assert.deepEqual(rows.map(r => ({ ...r, searches: Number(r.searches), users: Number(r.users) })), [
+      { command: 'compare', option: 'coin1', searches: 3, users: 2 },
+      { command: 'compare', option: 'coin2', searches: 1, users: 1 }
+    ]);
+  });
 });

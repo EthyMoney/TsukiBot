@@ -18,7 +18,7 @@
  *   3. Autocomplete fires once per keystroke. Logging all of those would bury
  *      the real signal under partial words ("b", "bi", "bit", "bitc"...) and
  *      inflate the table by an order of magnitude, so successive keystrokes of
- *      one search are coalesced into a single row holding the final query.
+ *      one search are coalesced into a single row naming the command and option.
  *      See recordAutocomplete.
  *
  * The pool is injected via init() rather than imported, which keeps this

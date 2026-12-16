@@ -917,8 +917,8 @@ async function buildUsageTrending(days, limit, { image = false } = {}) {
 }
 
 /**
- * Do autocomplete searches turn into commands, and what do people search for
- * that they never run?
+ * Do autocomplete searches turn into commands, and which options do people leave
+ * without running the command?
  * @param {number} days
  * @param {number} limit
  * @param {{image?: boolean}} [options]
@@ -939,8 +939,7 @@ async function buildUsageFunnel(days, limit, { image = false } = {}) {
   const converted = funnel.reduce((sum, row) => sum + Number(row.converted), 0);
   embed.setDescription(
     `**${render.compactNumber(searches)}** searches, **${render.compactNumber(converted)}** followed by the command ` +
-    `within a minute (**${render.percent(converted, searches, 0)}**). A search that never converts is a coin the ` +
-    'picker could not find, or a user who changed their mind.');
+    `within a minute (**${render.percent(converted, searches, 0)}**).`);
 
   const rows = funnel.map(row => ({ ...row, rate: render.percent(row.converted, row.searches, 0) }));
   embed.addFields({
@@ -956,10 +955,10 @@ async function buildUsageFunnel(days, limit, { image = false } = {}) {
 
   if (abandoned.length > 0) {
     embed.addFields({
-      name: 'Searched but never run',
+      name: 'Abandoned searches by option',
       value: render.codeBlock(render.renderTable(abandoned, [
-        { key: 'command', label: 'Command', width: 10 },
-        { key: 'query', label: 'Query', width: 18 },
+        { key: 'command', label: 'Command', width: 14 },
+        { key: 'option', label: 'Option', width: 14 },
         { key: 'searches', label: 'Times', align: 'right', width: 5, format: render.compactNumber },
         { key: 'users', label: 'Users', align: 'right', width: 5, format: render.compactNumber }
       ]))

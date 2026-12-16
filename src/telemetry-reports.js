@@ -1001,20 +1001,22 @@ async function getSearchFunnel(days, limit) {
 }
 
 /**
- * What people type into a picker and then never run: direct evidence of coins
- * the picker cannot find or tickers the normaliser misses.
+ * Which pickers people leave without running the command. Only group by Discord's
+ * command and option names, even for historical rows that still contain search text.
+ * Give the user the full conversion window before counting a search as abandoned.
  * @param {number} days
  * @param {number} limit
  */
 async function getAbandonedSearches(days, limit) {
   return query(`
     WITH searches AS (
-      SELECT event_id, occurred_at, user_id, command, params->>'query' AS query
+      SELECT occurred_at, user_id, command,
+             COALESCE(NULLIF(params->>'option', ''), subcommand, 'unknown') AS option
       FROM tsukibot.usage_events
       WHERE occurred_at > NOW() - $1::interval AND event_type = 'autocomplete'
-        AND params->>'query' IS NOT NULL
+        AND occurred_at <= NOW() - INTERVAL '60 seconds'
     )
-    SELECT s.command, s.query, COUNT(*) AS searches, COUNT(DISTINCT s.user_id) AS users
+    SELECT s.command, s.option, COUNT(*) AS searches, COUNT(DISTINCT s.user_id) AS users
     FROM searches s
     WHERE NOT EXISTS (
       SELECT 1 FROM tsukibot.usage_events c
@@ -1022,8 +1024,8 @@ async function getAbandonedSearches(days, limit) {
         AND c.occurred_at BETWEEN s.occurred_at - INTERVAL '10 seconds'
                               AND s.occurred_at + INTERVAL '60 seconds'
     )
-    GROUP BY s.command, s.query
-    ORDER BY searches DESC
+    GROUP BY s.command, s.option
+    ORDER BY searches DESC, s.command, s.option
     LIMIT $2
   `, [windowInterval(days), limit]);
 }
