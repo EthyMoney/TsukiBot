@@ -94,7 +94,11 @@ test('every registered slash path finishes its response with external services o
       return mem[p];
     },
     existsSync: (p) => !!mem[p],
-    promises: { writeFile: async (p, s) => (mem[p] = s), rename: async (p, q) => (mem[q] = mem[p]) }
+    promises: {
+      readFile: async (p) => readfile.readFileSync(p),
+      writeFile: async (p, s) => (mem[p] = s),
+      rename: async (p, q) => readfile.renameSync(p, q)
+    }
   };
   const pool = await require('../test-support/database')();
   t.after(() => pool.end());
@@ -133,6 +137,7 @@ test('every registered slash path finishes its response with external services o
       }
     },
     fs: readfile,
+    './getCoinsCG': {},
     express: express,
     'node-schedule': { scheduleJob: () => {} },
     'discord.js': { ...djs, Client, ShardClientUtil: class {} },
@@ -199,6 +204,10 @@ test('every registered slash path finishes its response with external services o
     AbortSignal,
     __dirname: root
   };
+  // Run the downloader against the same in-memory files as main.js.
+  vm.runInNewContext(fs.readFileSync(root + '/getCoinsCG.js', 'utf8'), {
+    exports: fake['./getCoinsCG'], require: ctx.require, process: { pid: 1 }
+  });
   vm.runInNewContext(fs.readFileSync(root + '/main.js', 'utf8') + seed, ctx, { filename: 'main.js' });
   await tick(10);
   vm.runInNewContext(
@@ -366,5 +375,53 @@ test('every registered slash path finishes its response with external services o
     run('cluster=renderer');
     await Promise.all(['1h','4h','1d'].map(frame=>run("renderChart(mockChart,'btcusdt','"+frame+"')")));
     assert.deepEqual(updates,['1d']);
+  });
+
+  // Use the real telemetry writer and report queries for these checks. The regular
+  // dispatcher tests above only need a list of the commands that finished.
+  const writer = load('./src/telemetry');
+  telemetry.recordSystemEvent = writer.recordSystemEvent;
+  run('aiSettings.coinSuggestions = true; anthropicClient = {};');
+  const ai = run('ai');
+  const usage = ai.sumUsage([{ input_tokens: 500, output_tokens: 100 }]);
+  const guess = t.mock.method(ai, 'guessCoins', async () => ({ guesses: [], usage }));
+
+  await t.test('unpriced watchlists skip AI, stock hints and public miss events', async (t) => {
+    const lookup = t.mock.method(run('stockHints'), 'lookup', async () => null);
+    const show = run('handleWatchlist');
+    for (const commandName of ['watchlist', 'tbpa']) {
+      const id = 'missing-' + commandName;
+      await pool.query('INSERT INTO tsukibot.watch_assets(user_id,coin_id,symbol) VALUES ($1,$2,$3)', [id, id, 'TEST']);
+      let reply;
+      await show({ commandName, user: { id }, deferred: true, editReply: async p => { reply = p; } }, 'show', []);
+      assert.ok(reply.content.includes(id));
+    }
+    assert.equal(lookup.mock.callCount(), 0);
+    assert.equal(guess.mock.callCount(), 0);
+    await writer.flush();
+    const misses = await pool.query("SELECT * FROM tsukibot.usage_events WHERE command='coin-not-found'");
+    assert.equal(misses.rows.length, 0);
+  });
+
+  await t.test('concurrent coin guesses report the shared provider cost once', async () => {
+    const suggest = run('suggestCoinsFor');
+    const ask = () => suggest('unknownasset', true, { user });
+    await Promise.all([ask(), ask()]);
+    await ask(); // a later cache hit is free too
+    assert.equal(guess.mock.callCount(), 1);
+    await writer.flush();
+    const [row] = await load('./src/telemetry-reports').getAiUsage(1);
+    assert.equal(row.feature, 'coin-guess');
+    assert.equal(Number(row.calls), 1);
+    assert.equal(Number(row.cost_usd), usage.costUsd);
+  });
+
+  await t.test('a successful coin list refresh updates the running index and autocomplete', async () => {
+    const listed = { id: 'new-asset', symbol: 'new', name: 'New Asset' };
+    ctx.fetch = async () => ({ ok: true, status: 200, json: async () => [listed] });
+    assert.equal(run("assets().byId.has('new-asset')"), false);
+    await run('updateCoins()');
+    assert.equal(run("assets().byId.get('new-asset').symbol"), 'new');
+    assert.equal(run("getCoinSuggestions('new')[0].value"), 'id:new-asset');
   });
 });

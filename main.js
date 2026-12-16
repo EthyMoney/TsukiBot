@@ -2398,10 +2398,14 @@ async function suggestCoinsFor(query, allowAI, interaction) {
   const worthAsking = suggestions.length === 0 || (coinSuggest.looksDescriptive(query) && suggestions[0].score > 1);
   if (allowAI && aiSettings.coinSuggestions === true && worthAsking && key.length >= 3 && getAnthropicClient()) {
     try {
-      const startedAt = Date.now();
-      const result = await aiBudget.shared('guess:' + key, () => runAI(interaction, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100))));
-      recordAiCall('coin-guess', result.usage, { durationMs: Date.now() - startedAt });
-      const guessed = result.guesses.map(guess => matchGuess(guess, pool)).filter(Boolean);
+      // Several lookups can wait on the same request. Record its cost once, alongside the call.
+      const guesses = await aiBudget.shared('guess:' + key, async () => {
+        const startedAt = Date.now();
+        const result = await runAI(interaction, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100)));
+        recordAiCall('coin-guess', result.usage, { durationMs: Date.now() - startedAt });
+        return result.guesses;
+      });
+      const guessed = guesses.map(guess => matchGuess(guess, pool)).filter(Boolean);
       const seen = new Set();
       suggestions = [...guessed, ...suggestions].filter(coin => !seen.has(coin.id) && seen.add(coin.id)).slice(0, 3);
     }
