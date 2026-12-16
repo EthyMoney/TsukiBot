@@ -71,10 +71,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t tsuki:test .
-      - run: |
+      - name: Smoke test Node, modules, and sharp
+        run: |
           docker run --rm tsuki:test node --check main.js
           docker run --rm -v "$PWD/test/ethereum.test.js:/app/test/ethereum.test.js:ro" tsuki:test node --test test/ethereum.test.js
           docker run --rm tsuki:test node -e "for (const m of ['discord.js','ccxt','./src/jobs','./src/util/ethereum','./deploy-commands','puppeteer-cluster']) require(m); if (!process.getuid()) process.exit(1)"
-          docker run --rm tsuki:test node -e "const c = require('./src/telemetry-charts'); if (!c.isAvailable()) process.exit(1);"
+          docker run --rm tsuki:test node -e "const c = require('./src/telemetry-charts'); (async () => { if (!c.isAvailable()) process.exit(1); const png = await c.renderPng('<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#000\"/></svg>'); if (!Buffer.isBuffer(png) || !png.length) process.exit(1); })()"
+      - name: Smoke test Chromium and Puppeteer screenshot
+        # Docker's default seccomp profile on ubuntu-latest blocks CLONE_NEWUSER,
+        # so Chromium's user-namespace sandbox cannot start inside a plain `docker run`.
+        # Pass --no-sandbox here only to smoke-test the bundled Chromium binary and libs.
+        run: |
           docker run --rm tsuki:test chromium --version
-          docker run --rm tsuki:test node -e "const p = require('puppeteer'); (async () => { const b = await p.launch({ headless: true, executablePath: process.env.CHROME_PATH }); const page = await b.newPage(); await page.setContent('<h1>ok</h1>'); const buf = await page.screenshot(); await b.close(); if (!buf.length) process.exit(1); })()"
+          docker run --rm --shm-size=256m tsuki:test node -e "const p = require('puppeteer'); (async () => { const b = await p.launch({ headless: true, executablePath: process.env.CHROME_PATH, args: ['--no-sandbox', '--disable-setuid-sandbox'] }); const page = await b.newPage(); await page.setContent('<h1>ok</h1>'); const buf = await page.screenshot(); await b.close(); if (!buf.length) process.exit(1); })()"
