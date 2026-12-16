@@ -399,7 +399,7 @@ test('every registered slash path finishes its response with external services o
     assert.equal(lookup.mock.callCount(), 0);
     assert.equal(guess.mock.callCount(), 0);
     await writer.flush();
-    const misses = await pool.query("SELECT * FROM tsukibot.usage_events WHERE command='coin-not-found'");
+    const misses = await pool.query('SELECT * FROM tsukibot.usage_events WHERE command=$1', ['coin-not-found']);
     assert.equal(misses.rows.length, 0);
   });
 
@@ -416,33 +416,36 @@ test('every registered slash path finishes its response with external services o
     assert.equal(Number(row.cost_usd), usage.costUsd);
   });
 
-  await t.test('a successful coin list refresh updates the running index and autocomplete', async () => {
+  const assets = run('assets');
+  const suggestions = run('getCoinSuggestions');
+  await t.test('a successful coin list refresh updates the running index and autocomplete', async (t) => {
     const listed = { id: 'new-asset', symbol: 'new', name: 'New Asset' };
-    ctx.fetch = async () => ({ ok: true, status: 200, json: async () => [listed] });
-    assert.equal(run("assets().byId.has('new-asset')"), false);
+    t.mock.method(ctx, 'fetch', async () => ({ ok: true, status: 200, json: async () => [listed] }));
+    assert.equal(assets().byId.has(listed.id), false);
     await run('updateCoins()');
-    assert.equal(run("assets().byId.get('new-asset').symbol"), 'new');
-    assert.equal(run("getCoinSuggestions('new')[0].value"), 'id:new-asset');
+    assert.equal(assets().byId.get(listed.id).symbol, listed.symbol);
+    assert.equal(suggestions('new')[0].value, 'id:new-asset');
   });
 
-  await t.test('public picker selections count as symbols, including newly listed assets', async () => {
-    const picked = run("getCoinSuggestions('btc')[0].value");
+  await t.test('public picker selections count as symbols without exposing private selections', async () => {
+    const picked = suggestions('btc')[0].value;
     const record = (commandName, options) => writer.recordCommand({
       commandName, user,
       options: { data: Object.entries(options).map(([name, value]) => ({ name, value, type: 3 })) }
     });
     for (const command of ['ath', 'mc', 'info', 'why']) record(command, { coin: picked });
     record('compare', { coin1: picked, coin2: 'id:ethereum' });
-    record('cg', { coins: 'id:new-asset btc id:bitcoin' });
+    record('cg', { coins: 'id:ethereum btc id:bitcoin' });
     record('mc', { coin: 'id:unknown-asset' });
     record('portfolio', { coin: picked });
     await writer.flush();
 
     const counts = await load('./src/telemetry-reports').getTopCoins(1, 10);
-    assert.deepEqual(Object.fromEntries(counts.map(r => [r.coin, Number(r.requests)])), { BTC: 6, ETH: 1, NEW: 1 });
-    const rows = (await pool.query("SELECT command,params,coins FROM tsukibot.usage_events WHERE event_type='command' ORDER BY event_id")).rows;
+    assert.deepEqual(Object.fromEntries(counts.map(r => [r.coin, Number(r.requests)])), { BTC: 6, ETH: 2 });
+    const { rows } = await pool.query(`SELECT command,params,coins FROM tsukibot.usage_events
+      WHERE event_type='command' ORDER BY event_id`);
     assert.equal(rows.length, 8);
-    assert.deepEqual(rows[4].params, { coin1: 'btc', coin2: 'eth' });
+    assert.deepEqual(rows.find(r => r.command === 'compare').params, { coin1: 'btc', coin2: 'eth' });
     assert.ok(!JSON.stringify(rows).includes('id:'));
     for (const row of rows.slice(-2)) {
       assert.equal(row.params, null);

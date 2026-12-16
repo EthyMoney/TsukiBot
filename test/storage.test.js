@@ -80,7 +80,7 @@ test('storage and recovery with migrations applied twice', async (t) => {
       },
       record
     );
-    await jobs.finish(db, task, 'sent');
+    assert.equal(await jobs.finish(db, task, 'sent'), false, 'an expired claim cannot publish a newer outcome');
     assert.equal((await one("SELECT * FROM tsukibot.deliveries WHERE kind='alert'")).state, 'failed');
     assert.equal(log.at(-1).params.delivery, 'failed');
   });
@@ -208,14 +208,16 @@ test('storage and recovery with migrations applied twice', async (t) => {
     assert.deepEqual(await counts(), [1, 0, 0]);
     await attempt(async () => { throw Error('temporary'); });
     assert.deepEqual(await counts(), [1, 0, 0]);
-    await db.query("UPDATE tsukibot.deliveries SET retry_at=NOW() WHERE kind='alert' AND state='pending'");
+    await db.query(`UPDATE tsukibot.deliveries SET retry_at=NOW()
+      WHERE kind='alert' AND state='pending'`);
     await attempt(async () => {});
     assert.deepEqual(await counts(), [1, 1, 0]);
 
     await fire();
     await attempt(async () => { throw Object.assign(Error('closed'), { code: 50007 }); });
     assert.deepEqual(await counts(), [2, 1, 1]);
-    await db.query("UPDATE tsukibot.deliveries SET state='pending',retry_at=NOW(),attempts=0 WHERE kind='alert' AND state='failed'");
+    await db.query(`UPDATE tsukibot.deliveries SET state='pending',retry_at=NOW(),attempts=0
+      WHERE kind='alert' AND state='failed'`);
     await attempt(async () => {});
     assert.deepEqual(await counts(), [2, 2, 0]);
 
