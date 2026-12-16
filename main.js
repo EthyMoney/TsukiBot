@@ -1465,7 +1465,7 @@ async function runPriceAlertScan() {
     if (price == null) continue;
     const hit = alert.direction === 'above' ? price >= Number(alert.target_price) : price <= Number(alert.target_price);
     const observed = prices[alert.coin_id].observed;
-    if (hit && alert.armed) await jobs.trigger(dbPool, alert, price, observed);
+    if (hit && alert.armed) await jobs.trigger(dbPool, alert, price, observed, telemetry.recordSystemEvent);
     if (!hit && !alert.armed) await jobs.rearm(dbPool, alert, observed);
   }
 }

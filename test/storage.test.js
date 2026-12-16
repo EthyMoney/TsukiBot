@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const jobs = require('../src/jobs');
 const personal = require('../src/personal');
+const telemetry = require('../src/telemetry');
 const reports = require('../src/telemetry-reports');
 const budget = require('../src/ai-budget');
 const { sumUsage } = require('../src/ai');
@@ -184,5 +185,45 @@ test('storage and recovery with migrations applied twice', async (t) => {
       const updated = await one('SELECT next_due FROM tsukibot.scheduled_posts WHERE job_id=$1', [post.job_id]);
       assert.equal(+updated.next_due, Date.parse(expected), 'sent at ' + sent);
     }
+  });
+
+  await t.test('a crossing counts once through automatic and manual DM retries', async () => {
+    telemetry.init({ dbPool: db });
+    const fire = async () => {
+      const alert = await one(`INSERT INTO tsukibot.pricealerts
+        (user_id,coin_id,symbol,coin_name,target_price,direction)
+        VALUES ('owner','bitcoin','BTC','Bitcoin',10,'above') RETURNING *`);
+      const trigger = () => jobs.trigger(db, alert, 11, Date.now(), telemetry.recordSystemEvent);
+      await trigger();
+      await trigger(); // a second worker saw the same price crossing
+    };
+    const attempt = (send) => jobs.deliver(db, 'alert', send, telemetry.recordSystemEvent);
+    const counts = async () => {
+      await telemetry.flush();
+      const row = await reports.getFeatureActivity(1);
+      return [row.alerts_fired, row.alerts_dm, row.alerts_failed].map(Number);
+    };
+
+    await fire();
+    assert.deepEqual(await counts(), [1, 0, 0]);
+    await attempt(async () => { throw Error('temporary'); });
+    assert.deepEqual(await counts(), [1, 0, 0]);
+    await db.query("UPDATE tsukibot.deliveries SET retry_at=NOW() WHERE kind='alert' AND state='pending'");
+    await attempt(async () => {});
+    assert.deepEqual(await counts(), [1, 1, 0]);
+
+    await fire();
+    await attempt(async () => { throw Object.assign(Error('closed'), { code: 50007 }); });
+    assert.deepEqual(await counts(), [2, 1, 1]);
+    await db.query("UPDATE tsukibot.deliveries SET state='pending',retry_at=NOW(),attempts=0 WHERE kind='alert' AND state='failed'");
+    await attempt(async () => {});
+    assert.deepEqual(await counts(), [2, 2, 0]);
+
+    // Before delivery IDs, the only reliable signal for a temporary failure was its pending state.
+    await db.query(`INSERT INTO tsukibot.usage_events(event_type,command,user_id,params) VALUES
+      ('system','alert-fired','legacy','{"delivery":"failed","state":"pending"}'),
+      ('system','alert-fired','legacy','{"delivery":"dm","state":"sent"}'),
+      ('system','alert-fired','legacy','{"delivery":"failed"}')`);
+    assert.deepEqual(await counts(), [4, 3, 1]);
   });
 });
