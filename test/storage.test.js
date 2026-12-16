@@ -163,4 +163,26 @@ test('storage and recovery with migrations applied twice', async (t) => {
     assert.equal(await one("SELECT user_id FROM tsukibot.deliveries WHERE kind='alert'"), undefined);
     assert.ok(await one('SELECT job_id FROM tsukibot.scheduled_posts'));
   });
+
+  await t.test('a daily post advances past both its scheduled time and its actual send time', async () => {
+    // Freeze the database clock for finish() only. Run the actual time zone and date arithmetic
+    // in PostgreSQL so a test is equally useful at midnight and in the middle of the day.
+    for (const [due, localTime, sent, expected] of [
+      ['2026-12-16T06:00:00Z', '00:00', '2026-12-16T05:59:45Z', '2026-12-17T06:00:00Z'],
+      ['2026-12-15T15:00:00Z', '09:00', '2026-12-16T06:01:00Z', '2026-12-16T15:00:00Z'],
+      ['2026-03-08T06:00:00Z', '00:00', '2026-03-08T06:00:00Z', '2026-03-09T05:00:00Z']
+    ]) {
+      const clock = {
+        query: (sql, args) => db.query(sql.replaceAll('NOW()', '$' + (args.length + 1) + '::timestamptz'), [...args, sent])
+      };
+      const post = await one(`INSERT INTO tsukibot.scheduled_posts
+        (guild_id,channel_id,created_by,command,interval_minutes,next_due,zone,local_time)
+        VALUES ('g','c','u','cg',1440,$1,'America/Chicago',$2) RETURNING job_id`, [due, localTime]);
+      const task = await one(`INSERT INTO tsukibot.deliveries(kind,user_id,job_id,due,attempts,payload)
+        VALUES ('post','u',$1,$2,1,'{}') RETURNING *`, [post.job_id, due]);
+      await jobs.finish(clock, task, 'sent');
+      const updated = await one('SELECT next_due FROM tsukibot.scheduled_posts WHERE job_id=$1', [post.job_id]);
+      assert.equal(+updated.next_due, Date.parse(expected), 'sent at ' + sent);
+    }
+  });
 });
