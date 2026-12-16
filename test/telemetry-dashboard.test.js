@@ -90,7 +90,7 @@ function makeReports() {
     getApiCreditsByDayAndEndpoint: rec('getApiCreditsByDayAndEndpoint', [{ day: day(1), endpoint: 'simple/price', calls: '300', ratelimited: '0' }]),
     getApiCreditsMonthComparison: rec('getApiCreditsMonthComparison', { month_to_date: '3000', prior_month_same_point: '2500', prior_month_total: '7800' }),
     getSearchFunnel: rec('getSearchFunnel', [{ command: 'price', searches: '500', converted: '320', users: '60' }]),
-    getAbandonedSearches: rec('getAbandonedSearches', [{ command: 'price', query: 'xyzcoin', searches: '9', users: '3' }]),
+    getAbandonedSearches: rec('getAbandonedSearches', [{ command: 'compare', option: 'coin2', searches: '9', users: '3' }]),
     getRecentEventsFiltered: rec('getRecentEventsFiltered', [{
       event_id: 1, occurred_at: ago(1), event_type: 'command', command: 'price', subcommand: null, user_id: '1',
       username: 'ethy', guild_id: '10', guild_name: 'Crypto Server', channel_id: '5', params: { coin: 'btc' },
@@ -716,6 +716,10 @@ test('the page renders every tab against the API without runtime errors', async 
         await tick(80);
         const text = window.document.getElementById('view').textContent;
         assert.ok(text.trim().length > 50, `${tab.textContent} rendered something`);
+        if (tab.textContent === 'Funnel') {
+          assert.match(text, /Abandoned searches.*Option.*coin2/);
+          assert.doesNotMatch(text, /Query/);
+        }
         for (const leak of ['undefined', 'NaN', '[object Object]', 'Infinity']) {
           assert.ok(!text.includes(leak), `${tab.textContent} leaked "${leak}"`);
         }

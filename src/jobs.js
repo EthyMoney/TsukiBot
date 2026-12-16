@@ -51,12 +51,12 @@ async function reserveAlertRequest(db, limit) {
 // Moving an alert to the delivery queue and retiring or disarming it are one operation.
 // Only the worker that actually changed the alert gets a row back from RETURNING. The saved
 // payload has everything needed for a retry, even after the original one-time alert is gone.
-async function trigger(db, alert, price, observed = Date.now()) {
+async function trigger(db, alert, price, observed = Date.now(), record) {
   const when = Number.isFinite(observed) ? observed : Date.now();
   const action = alert.recurring
     ? 'UPDATE tsukibot.pricealerts SET armed=false, last_transition=$3'
     : 'DELETE FROM tsukibot.pricealerts';
-  return db.query(
+  const result = await db.query(
     `WITH fired AS (
     ${action} WHERE alert_id=$1 AND armed AND (snooze_until IS NULL OR snooze_until <= NOW())
     AND (last_transition IS NULL OR last_transition < $3::timestamptz)
@@ -64,9 +64,20 @@ async function trigger(db, alert, price, observed = Date.now()) {
     RETURNING *
   ) INSERT INTO tsukibot.deliveries(kind,user_id,payload)
     SELECT 'alert', user_id, jsonb_build_object('id',alert_id,'coin',coin_id,'symbol',symbol,
-      'name',coin_name,'target',target_price,'direction',direction,'price',$2::numeric) FROM fired`,
+      'name',coin_name,'target',target_price,'direction',direction,'price',$2::numeric) FROM fired
+    RETURNING delivery_id`,
     [alert.alert_id, price, new Date(when)]
   );
+  // Only the worker that queued the crossing should count it. A recurring alert gets a
+  // fresh delivery ID each time it crosses, while all retries keep the original ID.
+  if (result.rows.length) {
+    record?.('alert-fired', {
+      userId: alert.user_id,
+      subcommand: alert.direction,
+      params: { delivery_id: String(result.rows[0].delivery_id) }
+    });
+  }
+  return result;
 }
 
 // The price has to cross back before we can fire again. Compare the quote's timestamp with
@@ -212,18 +223,20 @@ async function deliver(pool, kind, send, record, notify, { timeoutMs = DELIVERY_
     // someone to intervene. Keep failed DMs private and pause an unreachable scheduled post.
     const permanent = error && (task.attempts >= 5 || [50007, 10003, 50001, 50013].includes(error.code));
     const state = !error ? 'sent' : permanent ? 'failed' : 'pending';
-    const finalized = await transaction(pool, 'delivery:' + task.delivery_id, (db) => finish(db, task, state));
-    record(kind === 'post' ? 'scheduled-post' : 'alert-fired', {
+    const finished = await transaction(pool, 'delivery:' + task.delivery_id, (db) => finish(db, task, state));
+    if (!finished) continue; // A stale worker mustn't overwrite a newer result in the reports either.
+    record(kind === 'post' ? 'scheduled-post' : 'alert-delivery', {
       userId: task.user_id,
       guildId: post?.guild_id,
       channelId: post?.channel_id,
       subcommand: post?.command || task.payload?.direction,
-      params: post ? { job_id: String(post.job_id), state } : { delivery: error ? 'failed' : 'dm', state },
+      params: post ? { job_id: String(post.job_id), state } :
+        { delivery_id: String(task.delivery_id), delivery: error ? state : 'dm', state },
       durationMs: Date.now() - started,
       outcome: error ? 'error' : 'ok',
       error
     });
-    if (finalized && permanent && post && typeof notify === 'function') await notify(post).catch(() => {});
+    if (permanent && post && typeof notify === 'function') await notify(post).catch(() => {});
   }
 }
 

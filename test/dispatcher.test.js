@@ -94,7 +94,13 @@ test('every registered slash path finishes its response with external services o
       return mem[p];
     },
     existsSync: (p) => !!mem[p],
-    promises: { writeFile: async (p, s) => (mem[p] = s), rename: async (p, q) => (mem[q] = mem[p]) }
+    promises: {
+      mkdir: async () => {},
+      readFile: async (p) => readfile.readFileSync(p),
+      writeFile: async (p, s) => (mem[p] = s),
+      rename: async (p, q) => readfile.renameSync(p, q),
+      unlink: async (p) => { delete mem[p]; }
+    }
   };
   const pool = await require('../test-support/database')();
   t.after(() => pool.end());
@@ -133,6 +139,7 @@ test('every registered slash path finishes its response with external services o
       }
     },
     fs: readfile,
+    './getCoinsCG': {},
     express: express,
     'node-schedule': { scheduleJob: () => {} },
     'discord.js': { ...djs, Client, ShardClientUtil: class {} },
@@ -199,6 +206,11 @@ test('every registered slash path finishes its response with external services o
     AbortSignal,
     __dirname: root
   };
+  // Run the downloader against the same in-memory files as main.js.
+  vm.runInNewContext(fs.readFileSync(root + '/getCoinsCG.js', 'utf8'), {
+    exports: fake['./getCoinsCG'], module: {}, require: ctx.require, process: { pid: 1 },
+    console: ctx.console, AbortSignal, __dirname: root
+  });
   vm.runInNewContext(fs.readFileSync(root + '/main.js', 'utf8') + seed, ctx, { filename: 'main.js' });
   await tick(10);
   vm.runInNewContext(
@@ -394,5 +406,81 @@ test('every registered slash path finishes its response with external services o
     run('cluster=renderer');
     await Promise.all(['1h','4h','1d'].map(frame=>run("renderChart(mockChart,'btcusdt','"+frame+"')")));
     assert.deepEqual(updates,['1d']);
+  });
+
+  // Use the real telemetry writer and report queries for these checks. The regular
+  // dispatcher tests above only need a list of the commands that finished.
+  const writer = load('./src/telemetry');
+  telemetry.recordSystemEvent = writer.recordSystemEvent;
+  run('aiSettings.coinSuggestions = true; anthropicClient = {};');
+  const ai = run('ai');
+  const usage = ai.sumUsage([{ input_tokens: 500, output_tokens: 100 }]);
+  const guess = t.mock.method(ai, 'guessCoins', async () => ({ guesses: [], usage }));
+
+  await t.test('unpriced watchlists skip AI, stock hints and public miss events', async (t) => {
+    const lookup = t.mock.method(run('stockHints'), 'lookup', async () => null);
+    const show = run('handleWatchlist');
+    for (const commandName of ['watchlist', 'tbpa']) {
+      const id = 'missing-' + commandName;
+      await pool.query('INSERT INTO tsukibot.watch_assets(user_id,coin_id,symbol) VALUES ($1,$2,$3)', [id, id, 'TEST']);
+      let reply;
+      await show({ commandName, user: { id }, deferred: true, editReply: async p => { reply = p; } }, 'show', []);
+      assert.ok(reply.content.includes(id));
+    }
+    assert.equal(lookup.mock.callCount(), 0);
+    assert.equal(guess.mock.callCount(), 0);
+    await writer.flush();
+    const misses = await pool.query('SELECT * FROM tsukibot.usage_events WHERE command=$1', ['coin-not-found']);
+    assert.equal(misses.rows.length, 0);
+  });
+
+  await t.test('concurrent coin guesses report the shared provider cost once', async () => {
+    const suggest = run('suggestCoinsFor');
+    const ask = () => suggest('unknownasset', true, { user });
+    await Promise.all([ask(), ask()]);
+    await ask(); // a later cache hit is free too
+    assert.equal(guess.mock.callCount(), 1);
+    await writer.flush();
+    const [row] = await load('./src/telemetry-reports').getAiUsage(1);
+    assert.equal(row.feature, 'coin-guess');
+    assert.equal(Number(row.calls), 1);
+    assert.equal(Number(row.cost_usd), usage.costUsd);
+  });
+
+  const assets = run('assets');
+  const suggestions = run('getCoinSuggestions');
+  await t.test('a successful coin list refresh updates the running index and autocomplete', async (t) => {
+    const listed = { id: 'new-asset', symbol: 'new', name: 'New Asset' };
+    t.mock.method(ctx, 'fetch', async () => ({ ok: true, status: 200, json: async () => [listed] }));
+    assert.equal(assets().byId.has(listed.id), false);
+    await run('updateCoins()');
+    assert.equal(assets().byId.get(listed.id).symbol, listed.symbol);
+    assert.equal(suggestions('new')[0].value, 'id:new-asset');
+  });
+
+  await t.test('public picker selections count as symbols without exposing private selections', async () => {
+    const picked = suggestions('btc')[0].value;
+    const record = (commandName, options) => writer.recordCommand({
+      commandName, user,
+      options: { data: Object.entries(options).map(([name, value]) => ({ name, value, type: 3 })) }
+    });
+    for (const command of ['ath', 'mc', 'info', 'why']) record(command, { coin: picked });
+    record('compare', { coin1: picked, coin2: 'id:ethereum' });
+    record('cg', { coins: 'id:ethereum btc id:bitcoin' });
+    record('mc', { coin: 'id:unknown-asset' });
+    record('portfolio', { coin: picked });
+    await writer.flush();
+
+    const counts = await load('./src/telemetry-reports').getTopCoins(1, 10);
+    assert.deepEqual(Object.fromEntries(counts.map(r => [r.coin, Number(r.requests)])), { BTC: 6, ETH: 2 });
+    const { rows } = await pool.query(`SELECT command,params,coins FROM tsukibot.usage_events
+      WHERE event_type='command' ORDER BY event_id`);
+    assert.equal(rows.length, 8);
+    assert.deepEqual(rows.find(r => r.command === 'compare').params, { coin1: 'btc', coin2: 'eth' });
+    assert.ok(!JSON.stringify(rows).includes('id:'));
+    for (const row of rows.slice(-2)) {
+      assert.equal(row.params, null);
+      assert.equal(row.coins, null);
+    }
   });
 });

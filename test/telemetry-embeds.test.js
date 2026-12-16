@@ -62,7 +62,7 @@ function makePool(overrides = {}) {
       { command: 'price', searches: '400', converted: '320', users: '60' },
       { command: 'cg', searches: '150', converted: '90', users: '30' }
     ],
-    'WHERE NOT EXISTS': [{ command: 'price', query: 'hypercoin', searches: '6', users: '4' }],
+    'WHERE NOT EXISTS': [{ command: 'compare', option: 'coin2', searches: '6', users: '4' }],
     'WITH current_users AS': [{ active: '61', retained: '40', churned: '9', resurrected: '4' }],
     // feature inventory
     'AS max_per_user': [{ total: '42', users: '17', coins: '12', above: '30', below: '12', with_expiry: '5', expiring_7d: '2', oldest: ago(90000), newest: ago(30), max_per_user: '6' }],
@@ -223,6 +223,14 @@ function assertWellFormed(name, json) {
     assert.ok(!blob.includes(leak), `/usage ${name} leaked "${leak}" into its output`);
   }
 }
+
+test('/usage funnel labels abandoned searches by option', async () => {
+  reports.init({ dbPool: makePool() });
+  const { embed } = await embeds.buildUsageFunnel(7, 15);
+  const field = embed.toJSON().fields.find(f => f.name.includes('Abandoned'));
+  assert.match(field.value, /Option/);
+  assert.match(field.value, /compare\s+coin2/);
+});
 
 for (const [name, build] of BUILDERS) {
   test(`/usage ${name} builds an embed from realistic rows`, async () => {

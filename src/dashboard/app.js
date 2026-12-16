@@ -1824,15 +1824,15 @@
       })));
 
     root.appendChild(panel('Abandoned searches',
-      h('p', { class: 'panel-sub' }, 'Typed into a picker and never followed by a command: coins the picker cannot find, or tickers the normaliser misses.'),
+      h('p', { class: 'panel-sub' }, 'A search counts here after a minute if the user hasn’t run the command.'),
       renderTable({
         id: 'abandoned',
         rows: abandoned,
         defaultSort: { key: 'searches', dir: 'desc' },
-        emptyText: 'Every search in this window led to a command.',
+        emptyText: 'No abandoned searches in this window.',
         columns: [
           { key: 'command', label: 'Command', format: (v) => (v ? '/' + v : '–') },
-          { key: 'query', label: 'Query', className: 'wrap mono' },
+          { key: 'option', label: 'Option', className: 'wrap mono' },
           { key: 'searches', label: 'Searches', type: 'number' },
           { key: 'users', label: 'Users', type: 'number' }
         ]

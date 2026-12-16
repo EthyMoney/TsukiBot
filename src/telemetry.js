@@ -18,7 +18,7 @@
  *   3. Autocomplete fires once per keystroke. Logging all of those would bury
  *      the real signal under partial words ("b", "bi", "bit", "bitc"...) and
  *      inflate the table by an order of magnitude, so successive keystrokes of
- *      one search are coalesced into a single row holding the final query.
+ *      one search are coalesced into a single row naming the command and option.
  *      See recordAutocomplete.
  *
  * The pool is injected via init() rather than imported, which keeps this
@@ -35,6 +35,7 @@ const AUTOCOMPLETE_SETTLE_MS = 3000; // how long a search must be idle before it
 const MAX_PARAM_CHARS = 300;         // free-text options (translate, tag) get truncated to this
 
 let pool = null;
+let symbolForId;
 let log = () => { };
 let logError = () => { };
 let buffer = [];
@@ -49,11 +50,13 @@ let warnedAboutFailure = false;
  * telemetry unconfigured.
  * @param {object} options
  * @param {object} options.dbPool a pg.Pool
+ * @param {(id: string) => string|undefined} [options.symbolForId] local asset index lookup
  * @param {(msg: string) => void} [options.info]
  * @param {(msg: string) => void} [options.error]
  */
-function init({ dbPool, info, error } = {}) {
+function init({ dbPool, symbolForId: lookup, info, error } = {}) {
   pool = dbPool || null;
+  symbolForId = lookup;
   log = info || (() => { });
   logError = error || (() => { });
 
@@ -125,6 +128,8 @@ async function ensureTelemetryTable() {
 // Options whose value names a coin. /convert's from and to are included because
 // a conversion is a genuine expression of interest in both sides.
 const COIN_OPTION_NAMES = new Set(['coin', 'coins', 'coin1', 'coin2', 'from', 'to']);
+const ASSET_COMMANDS = new Set(['ath', 'mc', 'info', 'compare', 'why', 'cg']);
+const SYMBOL = /^[a-z0-9.]{1,20}$/i;
 
 // Quote currencies stripped off a trading pair so "BTCUSDT" counts as BTC.
 const QUOTE_SUFFIXES = ['USDT', 'USDC', 'BUSD', 'TUSD', 'PERP', 'USD', 'BTC', 'ETH', 'EUR', 'GBP'];
@@ -239,7 +244,9 @@ function extractCoins(command, params) {
     if (COIN_OPTION_NAMES.has(name)) {
       // "btc eth,ada" is a valid multi-coin value on /cg and friends.
       for (const piece of value.split(/[\s,]+/)) {
-        const coin = normalizeCoinToken(piece);
+        // These commands take individual assets. Treating WBTC or WETH as a pair
+        // would strip the quote suffix and report both as the same coin, "W".
+        const coin = ASSET_COMMANDS.has(command) && SYMBOL.test(piece) ? piece.toUpperCase() : normalizeCoinToken(piece);
         if (coin) found.push(coin);
       }
       continue;
@@ -458,7 +465,8 @@ function safeError(err) {
   return String(err.name || 'Error').slice(0, 64);
 }
 
-const SAFE_COIN_TOKEN_RE = /^(?:id:[a-z0-9._-]{1,64}|fiat:[a-z]{2,6}|[a-z0-9]{1,10}(?:[/:.-][a-z0-9]{1,12})?)$/i;
+const SYMBOL_LOOKUP_COMMANDS = new Set([...ASSET_COMMANDS, 'cmc', 'cc', 'convert']);
+const SAFE_PAIR_RE = /^[a-z0-9]{1,10}(?:[/:.-][a-z0-9]{1,12})?$/i;
 
 /**
  * Records a completed slash command.
@@ -478,9 +486,26 @@ function recordCommand(interaction, result = {}) {
     if (command === 'price' && raw.exchange) params.exchange = raw.exchange;
     if (PUBLIC_COIN_COMMANDS.has(command)) {
       for (const key of ['coin', 'coin1', 'coin2', 'coins', 'vs', 'from', 'to']) {
-        if (typeof raw[key] !== 'string') continue;
-        const symbols = raw[key].split(/[\s,]+/).filter(v => SAFE_COIN_TOKEN_RE.test(v));
-        if (symbols.length) params[key] = symbols.slice(0, 25).join(' ');
+        if (typeof raw[key] !== 'string' || !raw[key].trim()) continue;
+        const value = raw[key].trim();
+        const inputs = key === 'coins' ? value.split(/[\s,]+/) : [value];
+        const symbols = [];
+        for (const input of inputs) {
+          // Only a known ID can contribute a symbol. Never save the raw ID or fall back
+          // to treating part of an unknown ID as a user-supplied ticker.
+          if (/^id:/i.test(input)) {
+            if (SYMBOL_LOOKUP_COMMANDS.has(command)) {
+              const symbol = symbolForId?.(input.slice(3).toLowerCase());
+              if (typeof symbol === 'string' && SYMBOL.test(symbol)) symbols.push(symbol);
+            }
+          } else if (command === 'convert' && /^fiat:[a-z]{2,6}$/i.test(input)) {
+            symbols.push(input.slice(5).toLowerCase());
+          } else if (SAFE_PAIR_RE.test(input)) {
+            symbols.push(input);
+          }
+          if (symbols.length === 25) break;
+        }
+        if (symbols.length) params[key] = symbols.join(' ');
       }
     }
     const coinSource = PUBLIC_COIN_COMMANDS.has(command)
@@ -595,7 +620,8 @@ const SYSTEM_PARAMS = {
     'web_searches', 'requests', 'fell_back', 'est_cost_usd'],
   'coingecko-call': ['endpoint', 'status', 'keyed'],
   'scheduled-post': ['job_id', 'state'],
-  'alert-fired': ['delivery', 'state'],
+  'alert-fired': ['delivery_id'],
+  'alert-delivery': ['delivery_id', 'delivery', 'state'],
   'usage-digest': ['days', 'timezone'],
   'usage-watchdog': ['conditions'],
   'error-summary': ['telemetry_errors', 'log_lines'],

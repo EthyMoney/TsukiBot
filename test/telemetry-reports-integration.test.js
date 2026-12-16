@@ -100,8 +100,8 @@ test('telemetry-reports executes all SQL queries cleanly against PostgreSQL/PGli
 
   await t.test('getAbandonedSearches works when raw query text is redacted', async () => {
     const abandoned = await reports.getAbandonedSearches(7, 10);
-    assert.ok(abandoned.some(r => r.command === 'cg' && r.query === 'coins'),
-      'abandoned autocomplete without params.query must still be reported');
+    assert.ok(abandoned.some(r => r.command === 'cg' && r.option === 'coins'),
+      'abandoned autocomplete without params.query must still be reported by option');
   });
 
   await t.test('all remaining report queries execute without SQL errors', async () => {

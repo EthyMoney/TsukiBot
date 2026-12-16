@@ -177,6 +177,8 @@ dbPool.on('error', (err) => {
 // low volume (one batched INSERT every few seconds) and the read side runs only when an admin asks.
 telemetry.init({
   dbPool,
+  // The index can change after a refresh. Resolve picker IDs against the current list.
+  symbolForId: id => assets().byId.get(id)?.symbol,
   info: (msg) => console.log(pc.green(msg)),
   error: (msg) => console.log(pc.red(msg))
 });
@@ -1495,7 +1497,7 @@ async function runPriceAlertScan() {
     if (price == null) continue;
     const hit = alert.direction === 'above' ? price >= Number(alert.target_price) : price <= Number(alert.target_price);
     const observed = prices[alert.coin_id].observed;
-    if (hit && alert.armed) await jobs.trigger(dbPool, alert, price, observed);
+    if (hit && alert.armed) await jobs.trigger(dbPool, alert, price, observed, telemetry.recordSystemEvent);
     if (!hit && !alert.armed) await jobs.rearm(dbPool, alert, observed);
   }
 }
@@ -2464,10 +2466,14 @@ async function suggestCoinsFor(query, allowAI) {
   const worthAsking = suggestions.length === 0 || (coinSuggest.looksDescriptive(query) && suggestions[0].score > 1);
   if (allowAI && aiSettings.coinSuggestions === true && worthAsking && key.length >= 3 && getAnthropicClient()) {
     try {
-      const startedAt = Date.now();
-      const result = await aiBudget.shared('guess:' + key, () => runAI(null, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100))));
-      recordAiCall('coin-guess', result.usage, { durationMs: Date.now() - startedAt });
-      const guessed = result.guesses.map(guess => matchGuess(guess, pool)).filter(Boolean);
+      // Several lookups can wait on the same request. Record its cost once, alongside the call.
+      const guesses = await aiBudget.shared('guess:' + key, async () => {
+        const startedAt = Date.now();
+        const result = await runAI(null, () => ai.guessCoins(getAnthropicClient(), String(query).slice(0, 100)));
+        recordAiCall('coin-guess', result.usage, { durationMs: Date.now() - startedAt });
+        return result.guesses;
+      });
+      const guessed = guesses.map(guess => matchGuess(guess, pool)).filter(Boolean);
       const seen = new Set();
       suggestions = [...guessed, ...suggestions].filter(coin => !seen.has(coin.id) && seen.add(coin.id)).slice(0, 3);
     }
@@ -5336,7 +5342,7 @@ async function updateCoins() {
   // Await the refresh before rebuilding the index. Reading the file first meant the bot
   // used the previous run's contents and newly listed coins stayed unknown for an extra cycle.
   // Pass the key config through so this call gets the same rate limit as the rest of the refresh.
-  const updated = await reloaderCG.update(getCGRestConfig(), trackedProvider('list'));
+  const updated = await reloaderCG.update(getCGRestConfig(), trackedProvider('list'), './common/coinsCG.json');
   if (!updated) {
     console.log(pc.yellow('Coin list refresh failed, keeping the previously known coins.'));
     return;

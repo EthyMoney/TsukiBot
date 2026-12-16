@@ -174,6 +174,7 @@ test('telemetry preserves WBTC/WETH/STETH tickers, covers /c /convert /cmc /cc, 
   const blockInsert = new Promise(resolve => { resolveInsert = resolve; });
 
   telemetry.init({
+    symbolForId: id => ({ bitcoin: 'btc', ethereum: 'eth' }[id]),
     dbPool: {
       async query(sql, params) {
         if (sql.includes('INSERT INTO tsukibot.usage_events')) {
@@ -218,12 +219,12 @@ test('telemetry preserves WBTC/WETH/STETH tickers, covers /c /convert /cmc /cc, 
   const flat = inserted[0];
   const cols = telemetry.COLUMNS.length;
   const col = (row, name) => flat[row * cols + telemetry.COLUMNS.indexOf(name)];
-  assert.deepEqual(col(0, 'coins'), ['WBTC', 'WETH', 'STETH', 'BITCOIN']);
+  assert.deepEqual(col(0, 'coins'), ['WBTC', 'WETH', 'STETH', 'BTC']);
   assert.ok(col(0, 'username').length <= 64, 'username clamped to VARCHAR(64)');
   assert.ok(col(0, 'guild_name').length <= 120, 'guild_name clamped to VARCHAR(120)');
   assert.equal(col(0, 'duration_ms'), 0, 'negative durationMs clamped to 0');
   assert.deepEqual(col(1, 'coins'), ['BTC']);
-  assert.deepEqual(col(2, 'coins'), ['ETHEREUM', 'USD']);
+  assert.deepEqual(col(2, 'coins'), ['ETH', 'USD']);
 });
 
 /* --------------------------------------------

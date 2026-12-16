@@ -1034,20 +1034,22 @@ async function getSearchFunnel(days, limit) {
 }
 
 /**
- * What people type into a picker and then never run: direct evidence of coins
- * the picker cannot find or tickers the normaliser misses.
+ * Which pickers people leave without running the command. Only group by Discord's
+ * command and option names, even for historical rows that still contain search text.
+ * Give the user the full conversion window before counting a search as abandoned.
  * @param {number} days
  * @param {number} limit
  */
 async function getAbandonedSearches(days, limit) {
   return query(`
     WITH searches AS (
-      SELECT event_id, occurred_at, user_id, command,
-             COALESCE(params->>'query', params->>'option', subcommand, 'search') AS query
+      SELECT occurred_at, user_id, command,
+             COALESCE(NULLIF(params->>'option', ''), subcommand, 'unknown') AS option
       FROM tsukibot.usage_events
       WHERE occurred_at > NOW() - $1::interval AND event_type = 'autocomplete'
+        AND occurred_at <= NOW() - INTERVAL '60 seconds'
     )
-    SELECT s.command, s.query, COUNT(*) AS searches, COUNT(DISTINCT s.user_id) AS users
+    SELECT s.command, s.option, COUNT(*) AS searches, COUNT(DISTINCT s.user_id) AS users
     FROM searches s
     WHERE NOT EXISTS (
       SELECT 1 FROM tsukibot.usage_events c
@@ -1055,8 +1057,8 @@ async function getAbandonedSearches(days, limit) {
         AND c.occurred_at BETWEEN s.occurred_at - INTERVAL '10 seconds'
                               AND s.occurred_at + INTERVAL '60 seconds'
     )
-    GROUP BY s.command, s.query
-    ORDER BY searches DESC
+    GROUP BY s.command, s.option
+    ORDER BY searches DESC, s.command, s.option
     LIMIT $2
   `, [windowInterval(days), clampLimit(limit)]);
 }
@@ -1338,15 +1340,25 @@ async function getFeatureInventory(limit = 10) {
  * @param {number} days
  */
 async function getFeatureActivity(days) {
+  // A manual /alert retry can turn a failed DM into a success. Pair each crossing with
+  // its latest attempt. Older bots put the outcome on the firing itself and emitted
+  // extra rows for pending retries, which we skip.
   const [row] = await query(`
+    WITH latest_delivery AS (
+      SELECT DISTINCT ON (params->>'delivery_id')
+        params->>'delivery_id' AS delivery_id, params->>'delivery' AS delivery
+      FROM tsukibot.usage_events
+      WHERE occurred_at > NOW() - $1::interval AND command = 'alert-delivery' AND event_type = 'system'
+      ORDER BY params->>'delivery_id', occurred_at DESC, event_id DESC
+    )
     SELECT
       COUNT(*) FILTER (WHERE command = 'alert' AND subcommand = 'add' AND event_type = 'command' AND outcome = 'ok')      AS alerts_created,
       COUNT(*) FILTER (WHERE command = 'alert' AND subcommand = 'remove' AND event_type = 'command' AND outcome = 'ok')   AS alerts_removed,
       COUNT(DISTINCT user_id) FILTER (WHERE command = 'alert' AND event_type = 'command')                                AS alert_users,
       COUNT(*) FILTER (WHERE command = 'alert-fired')                                                                      AS alerts_fired,
-      COUNT(*) FILTER (WHERE command = 'alert-fired' AND params->>'delivery' = 'dm')                                      AS alerts_dm,
-      COUNT(*) FILTER (WHERE command = 'alert-fired' AND params->>'delivery' = 'channel')                                 AS alerts_channel,
-      COUNT(*) FILTER (WHERE command = 'alert-fired' AND params->>'delivery' = 'failed')                                  AS alerts_failed,
+      COUNT(*) FILTER (WHERE command = 'alert-fired' AND COALESCE(d.delivery, params->>'delivery') = 'dm') AS alerts_dm,
+      COUNT(*) FILTER (WHERE command = 'alert-fired' AND COALESCE(d.delivery, params->>'delivery') = 'channel') AS alerts_channel,
+      COUNT(*) FILTER (WHERE command = 'alert-fired' AND COALESCE(d.delivery, params->>'delivery') = 'failed') AS alerts_failed,
       COUNT(*) FILTER (WHERE command = 'portfolio' AND event_type = 'command')                                            AS portfolio_uses,
       COUNT(DISTINCT user_id) FILTER (WHERE command = 'portfolio' AND event_type = 'command')                            AS portfolio_users,
       COUNT(*) FILTER (WHERE command = 'portfolio' AND subcommand = 'set' AND event_type = 'command' AND outcome = 'ok')  AS portfolio_sets,
@@ -1357,7 +1369,9 @@ async function getFeatureActivity(days) {
       COUNT(*) FILTER (WHERE command IN ('watchlist', 'tbpa', 'tbpa-add', 'tbpa-remove') AND event_type = 'command')                   AS watchlist_uses,
       COUNT(DISTINCT user_id) FILTER (WHERE command IN ('watchlist', 'tbpa', 'tbpa-add', 'tbpa-remove') AND event_type = 'command')   AS watchlist_users
     FROM tsukibot.usage_events
+    LEFT JOIN latest_delivery d ON command = 'alert-fired' AND params->>'delivery_id' = d.delivery_id
     WHERE occurred_at > NOW() - $1::interval
+      AND (command <> 'alert-fired' OR params->>'state' IS DISTINCT FROM 'pending')
   `, [windowInterval(days)]);
   return row || {};
 }

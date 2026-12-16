@@ -133,6 +133,11 @@ test('extractCoins reads both sides of a comparison', () => {
   assert.deepEqual(telemetry.extractCoins('compare', { coin1: 'btc', coin2: 'eth' }), ['BTC', 'ETH']);
 });
 
+test('asset symbols ending in quote currencies stay intact while pairs still split', () => {
+  assert.deepEqual(telemetry.extractCoins('compare', { coin1: 'wbtc', coin2: 'weth' }), ['WBTC', 'WETH']);
+  assert.deepEqual(telemetry.extractCoins('price', { coin: 'btcusdt' }), ['BTC']);
+});
+
 test('extractCoins reads both sides of a conversion', () => {
   assert.deepEqual(telemetry.extractCoins('convert', { from: 'btc', to: 'eur', amount: 1 }), ['BTC', 'EUR']);
 });
