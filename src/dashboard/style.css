@@ -260,7 +260,7 @@ table.data tr.selected { background: rgba(157, 141, 255, .12); }
 .outcome.ok { color: var(--green); border-color: rgba(46, 224, 138, .4); }
 .outcome.error { color: var(--red); border-color: rgba(255, 90, 118, .4); }
 .outcome.expired, .outcome.ratelimited, .outcome.timeout { color: var(--amber); border-color: rgba(255, 182, 56, .4); }
-.outcome.cancelled, .outcome.noop { color: var(--muted); }
+.outcome.cancelled, .outcome.noop, .outcome.rejected { color: var(--muted); }
 
 .json { font-family: var(--mono); font-size: 12px; color: var(--muted); max-width: 360px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom; white-space: nowrap; }
 

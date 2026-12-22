@@ -1875,7 +1875,7 @@
       field('User ID', 'user', { placeholder: '1234567890', className: 'wide' }),
       field('Guild ID', 'guild', { placeholder: '1234567890', className: 'wide' }),
       field('Coin', 'coin', { placeholder: 'BTC', className: 'narrow' }),
-      field('Outcome', 'outcome', { options: ['ok', 'error', 'expired', 'ratelimited', 'timeout', 'cancelled', 'noop'] }),
+      field('Outcome', 'outcome', { options: ['ok', 'error', 'expired', 'rejected', 'ratelimited', 'timeout', 'cancelled', 'noop'] }),
       field('Error kind', 'error_kind', { placeholder: 'e.g. cg-not-found' }),
       field('Type', 'type', { options: ['command', 'autocomplete', 'button', 'system'] }),
       field('Limit', 'limit', { type: 'number', min: 1, max: 500, className: 'narrow' }),

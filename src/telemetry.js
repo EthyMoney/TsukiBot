@@ -472,7 +472,7 @@ const SAFE_PAIR_RE = /^[a-z0-9]{1,10}(?:[/:.-][a-z0-9]{1,12})?$/i;
  * Records a completed slash command.
  * @param {object} interaction
  * @param {object} [result]
- * @param {string} [result.outcome] ok | error | expired
+ * @param {string} [result.outcome] ok | error | expired | rejected (the user asked for something that doesn't exist)
  * @param {any} [result.error]
  * @param {number} [result.durationMs]
  */

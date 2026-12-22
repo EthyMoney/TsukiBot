@@ -90,8 +90,21 @@ function makeResponder(interaction) {
       if (typeof code === 'string' && code) err.code = code;
       interaction.failure = err;
       return this.send(message);
+    },
+    // The bot worked, but the user asked for something that doesn't exist, like an unlisted pair.
+    // Recorded as "rejected" with this code, so typos don't count toward the error rate.
+    reject(message, code) {
+      interaction.rejection = Object.assign(new Error(code), { code });
+      return this.send(message);
     }
   };
+}
+
+// What telemetry should record for a finished command or button press.
+function resultOf({ failure, rejection }) {
+  if (failure) return { outcome: failure.code === 10062 ? 'expired' : 'error', error: failure };
+  if (rejection) return { outcome: 'rejected', error: rejection };
+  return { outcome: 'ok', error: undefined };
 }
 
 async function dispatch(interaction, { dbReady, telemetry, handle, log = console.error }) {
@@ -129,8 +142,7 @@ async function dispatch(interaction, { dbReady, telemetry, handle, log = console
     if (command !== 'privacy') {
       try {
         telemetry.recordCommand(interaction, {
-          outcome: interaction.failure?.code === 10062 ? 'expired' : interaction.failure ? 'error' : 'ok',
-          error: interaction.failure,
+          ...resultOf(interaction),
           durationMs: Date.now() - startedAt
         });
       } catch {
@@ -139,4 +151,4 @@ async function dispatch(interaction, { dbReady, telemetry, handle, log = console
     }
   }
 }
-module.exports = { dispatch, makeResponder, deferReply, describeReplyFailure };
+module.exports = { dispatch, makeResponder, resultOf, deferReply, describeReplyFailure };

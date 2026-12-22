@@ -53,6 +53,7 @@ test('conversions preserve tiny prices, reject stale or zero prices and distingu
 test('exact exchange symbols and unified percentages are retained', async () => {
   let symbol;
   const api = {
+    loadMarkets: async () => ({ 'ETH/BTC': { symbol: 'ETH/BTC', base: 'ETH', quote: 'BTC', spot: true } }),
     fetchTicker: async (s) => {
       symbol = s;
       return { symbol: s, last: 0.05, percentage: 1.25, info: { dailyChange: 40 } };
@@ -63,6 +64,31 @@ test('exact exchange symbols and unified percentages are retained', async () => 
   assert.match(quote, /0.05 BTC \(1.25%\)/);
   api.fetchTicker = async () => ({ symbol: 'ETH/USD', last: 1 });
   assert.equal(await market.exchangeQuote(api, 'poloniex', 'eth', 'btc'), null);
+});
+
+test('unlisted pairs are the user\'s mistake, exchange failures are not', async () => {
+  const listed = (symbol, extra) => ({ symbol, base: symbol.split('/')[0], quote: symbol.split('/')[1], spot: true, ...extra });
+  const reloads = [];
+  const markets = { a: listed('WEMIX/USD'), b: listed('BTC/USD'), c: listed('OLD/USD', { active: false }) };
+  const api = {
+    loadMarkets: async (reload) => { if (reload) reloads.push(1); return markets; },
+    fetchTicker: async (s) => ({ symbol: s, last: 2 })
+  };
+  const ask = (coin, vs) => market.exchangeQuote(api, 'kraken', coin, vs);
+  await assert.rejects(ask('wemix', 'idr'), { userInput: true, code: 'PAIR_NOT_LISTED',
+    message: "Kraken doesn't have **WEMIX/IDR**. Available there: WEMIX/USD." });
+  await assert.rejects(ask('nope'), { userInput: true, code: 'NOT_LISTED', message: /Kraken doesn't list \*\*NOPE/ });
+  await assert.rejects(ask('old', 'btc'), { code: 'NOT_LISTED' });
+  await assert.rejects(ask('b@d'), { userInput: true, code: 'BAD_TICKER' });
+  assert.equal(reloads.length, 1, 'repeated misses refresh the listings at most hourly');
+  assert.match(await ask('wemix', 'usd'), /WEMIX\/USD/);
+
+  // A pair listed after the bot started is found by the refresh.
+  const fresh = { ...api, loadMarkets: async (reload) => reload ? { a: listed('NEW/USD') } : {} };
+  assert.match(await market.exchangeQuote(fresh, 'kraken', 'new', 'usd'), /NEW\/USD/);
+
+  const down = { loadMarkets: async () => { throw Object.assign(new Error('down'), { name: 'NetworkError' }); } };
+  await assert.rejects(market.exchangeQuote(down, 'kraken', 'btc', 'usd'), (err) => err.name === 'NetworkError' && !err.userInput);
 });
 
 test('confirmations enforce ownership and single use, including double clicks', async () => {

@@ -55,6 +55,7 @@ test('every registered slash path finishes its response with external services o
     current;
   const logs = [];
   let publicSends = 0;
+  let stockReply = null;
   const user = {
     id: '11',
     username: 'demo',
@@ -95,6 +96,7 @@ test('every registered slash path finishes its response with external services o
   }
   class Api {
     quote(symbol, cb) {
+      if (stockReply) return cb(...stockReply);
       cb(null, { c: 120, o: 100 });
     }
     symbolSearch(q, cb) {
@@ -102,6 +104,12 @@ test('every registered slash path finishes its response with external services o
     }
   }
   class Exchange {
+    async loadMarkets() {
+      return Object.fromEntries(['BTC/USD', 'BTC/USDT'].map(symbol => {
+        const [base, quote] = symbol.split('/');
+        return [symbol, { symbol, base, quote, spot: true, swap: true }];
+      }));
+    }
     async fetchTicker() {
       return { last: 5, open: 2, percentage: 1, info: { dailyChange: '.01', priceChangePercent: 1, o: 2 } };
     }
@@ -398,6 +406,39 @@ test('every registered slash path finishes its response with external services o
     }
   }
   assert.ok(events.length >= 75);
+  await t.test('/price and /stocks separate bad requests from provider failures', async () => {
+    const ask = async (commandName, args) => {
+      const sent = [];
+      await handle({
+        commandName, user, guild, guildId: guild.id, channelId: channel.id, client: main, createdTimestamp: Date.now(),
+        options: { data: [], getString: (n) => args[n] ?? null, getBoolean: () => null },
+        isAutocomplete: () => false, isButton: () => false, isStringSelectMenu: () => false, isChatInputCommand: () => true,
+        deferReply: async function () { this.deferred = true; },
+        editReply: async function (p) { this.replied = true; sent.push(p); }
+      });
+      const { ok, error } = events.at(-1);
+      return [ok, error?.code, sent.join()];
+    };
+    assert.equal((await ask('price', { exchange: 'kraken', coin: 'btc', vs: 'usd' }))[0], 'ok');
+    let [outcome, code, text] = await ask('price', { exchange: 'coinbase', coin: 'wemix' });
+    assert.deepEqual([outcome, code], ['rejected', 'NOT_LISTED']);
+    assert.match(text, /Coinbase doesn't list \*\*WEMIX\*\*/);
+    const broken = t.mock.method(Exchange.prototype, 'fetchTicker', async () => {
+      throw Object.assign(new Error('x'), { name: 'NetworkError' });
+    });
+    [outcome, code] = await ask('price', { exchange: 'kraken', coin: 'btc', vs: 'usd' });
+    assert.deepEqual([outcome, code], ['error', 'NetworkError']);
+    broken.mock.restore();
+
+    vm.runInNewContext("keys.finnhub='fake'", ctx);
+    const stock = async (...reply) => { stockReply = reply; return (await ask('stocks', { symbol: 'wemix' })).slice(0, 2); };
+    assert.deepEqual(await stock({ error: 'no access' }, null, { status: 403 }), ['rejected', 'NOT_LISTED']);
+    assert.deepEqual(await stock(null, { c: 0 }, { status: 200 }), ['rejected', 'NOT_LISTED']);
+    assert.deepEqual(await stock({ error: 'bad key' }, null, { status: 401 }), ['error', 'FINNHUB_401']);
+    assert.deepEqual(await stock({ error: 'limit' }, null, { status: 429 }), ['error', 'FINNHUB_429']);
+    stockReply = null;
+    vm.runInNewContext('delete keys.finnhub', ctx);
+  });
   assert.ok(!logs.join().includes('sensitive-test-message'));
   const run = (source) => vm.runInNewContext(source, ctx);
   await assert.rejects(run('sendUsageReport({})'), /No owner/);

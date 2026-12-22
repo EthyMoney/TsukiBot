@@ -640,18 +640,23 @@ async function getPriceCC(coins, channel) {
 
 async function getStocks(symbol, channel) {
   if (!keys.finnhub) return channel.fail('Stock quotes are not configured.');
-  if (!/^[A-Z0-9.-]{1,16}$/i.test(symbol)) return channel.fail('Enter a valid stock ticker.');
+  if (!/^[A-Z0-9.-]{1,16}$/i.test(symbol)) return channel.reject('Enter a valid stock ticker.', 'BAD_TICKER');
+  symbol = symbol.toUpperCase();
+  const unsupported = () => channel.reject(`No stock quote for **${symbol}**. /stocks covers US-listed tickers. For a coin, use /cg.`, 'NOT_LISTED');
   const data = await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Stock quote timed out')), 10000);
-    finnhubClient.quote(symbol.toUpperCase(), (err, result) => {
+    const timeout = setTimeout(() => reject(Object.assign(new Error('Stock quote timed out'), { code: 'FINNHUB_TIMEOUT' })), 10000);
+    finnhubClient.quote(symbol, (err, result, response) => {
       clearTimeout(timeout);
-      if (err) reject(err);
+      // Finnhub answers 403 for coins and foreign listings our plan doesn't include (a bad key is 401).
+      if (err && response?.status === 403) resolve(null);
+      // Its error is a bare response body, so give it a name the logs and telemetry can use.
+      else if (err) reject(Object.assign(new Error('Finnhub request failed'), { code: 'FINNHUB_' + (response?.status || 'ERROR') }));
       else resolve(result);
     });
   });
-  if (!market.validPrice(data?.c)) return channel.fail('No quote available for ' + symbol + '.');
+  if (!market.validPrice(data?.c)) return unsupported();
   const pct = Number.isFinite(data.dp) ? data.dp : data.o > 0 ? (data.c / data.o - 1) * 100 : null;
-  return channel.send(market.row(symbol.toUpperCase(), data.c, pct));
+  return channel.send(market.row(symbol, data.c, pct));
 }
 
 //------------------------------------------
@@ -3231,7 +3236,7 @@ client.on('guildDelete', guild => {
   The first message is sent via reply/editReply, and any additional messages
   are sent via followUp, so multi-message commands work correctly.
 */
-const { dispatch, makeResponder, deferReply, describeReplyFailure } = require('./src/dispatcher');
+const { dispatch, makeResponder, resultOf, deferReply, describeReplyFailure } = require('./src/dispatcher');
 
 /*
   Ticker autocomplete.
@@ -3844,7 +3849,7 @@ client.on('interactionCreate', async interaction => {
       else if (interaction.customId.startsWith(chartAi.EXPLAIN_PREFIX)) await handleChartExplain(interaction);
       else if (interaction.customId.startsWith('usage')) await handleUsageComponent(interaction);
       else if (interaction.customId.startsWith('stocks:')) await handleStockButton(interaction);
-      telemetry.recordButton(interaction, { outcome: interaction.failure ? 'error' : 'ok', error:interaction.failure, durationMs: Date.now() - buttonStart });
+      telemetry.recordButton(interaction, { ...resultOf(interaction), durationMs: Date.now() - buttonStart });
     }
     catch (err) {
       console.warn('Component failure:', err.code || err.name);
@@ -3887,8 +3892,11 @@ client.on('interactionCreate', async interaction => {
         try {
           const result = await market.exchangeQuote(exchange,venue,opts.getString('coin'),opts.getString('vs'));
           if (result) await reply.send(result);
-          else await reply.fail('Pair unavailable. Select another quote currency.');
-        } catch { await reply.fail('Could not quote this exact pair on ' + venue + '. Check the pair or try again.'); }
+          else await reply.fail('No current price for this pair on ' + venue + '. Try another quote currency.', 'NO_PRICE');
+        } catch (err) {
+          if (err.userInput) await reply.reject(err.message, err.code);
+          else await reply.fail('Could not get a price from ' + venue + ' right now. Try again shortly.', err.name);
+        }
         break;
       }
 
