@@ -46,6 +46,31 @@ function applyPrivateFlags(interaction, payload) {
   return next;
 }
 
+// 40060 on a first defer means Discord already holds an acknowledgement for this interaction: the
+// first attempt got through, its response was lost or came back as a 5xx, and the REST client
+// retried. The defer did take effect, so record that and carry on. Otherwise the command fails and
+// the user is left on "thinking...".
+async function deferReply(interaction, options) {
+  try {
+    return await interaction.deferReply(options);
+  } catch (err) {
+    if (err?.code !== 40060 || interaction.deferred || interaction.replied) throw err;
+    interaction.deferred = true;
+  }
+}
+
+// Recognises an interaction callback, edit or follow-up that failed on Discord's side and returns
+// one line about it, or null. The URL carries the interaction token, so never log it.
+function describeReplyFailure(err) {
+  if (typeof err?.url !== 'string') return null;
+  const match = err.url.match(/\/(interactions|webhooks)\/(\d+)\//);
+  if (!match) return null;
+  const status = Number(err.status);
+  if (!(status >= 500 || err.code === 10062 || err.code === 40060)) return null;
+  const route = match[1] === 'interactions' ? 'interaction ' + match[2] + ' callback' : 'reply edit/follow-up';
+  return `${err.code || status} ${err.message} (${err.method || '?'} ${route})`;
+}
+
 function makeResponder(interaction) {
   return {
     // expose the guild for legacy functions that read channel.guild.name
@@ -76,7 +101,7 @@ async function dispatch(interaction, { dbReady, telemetry, handle, log = console
   try {
     if (!selfAcknowledging.has(command)) {
       const hidden = privateCommands.has(command) || (command === 'c' && opts.getBoolean('private'));
-      await interaction.deferReply(hidden ? { flags: MessageFlags.Ephemeral } : {});
+      await deferReply(interaction, hidden ? { flags: MessageFlags.Ephemeral } : {});
     }
     if (needsStorage.has(command) && !dbReady) {
       await reply.fail('Storage is not ready yet. Retry shortly.', 'STORAGE_NOT_READY');
@@ -114,4 +139,4 @@ async function dispatch(interaction, { dbReady, telemetry, handle, log = console
     }
   }
 }
-module.exports = { dispatch, makeResponder };
+module.exports = { dispatch, makeResponder, deferReply, describeReplyFailure };

@@ -4,6 +4,43 @@ const test = require('node:test'),
 const root = require('node:path').resolve(__dirname, '..');
 const load = require('node:module').createRequire(root + '/main.js');
 
+test('a defer Discord already acknowledged continues, other defer errors do not', async () => {
+  const { dispatch, deferReply } = load('./src/dispatcher');
+  const run = async (code) => {
+    const sent = [], recorded = [], logged = [];
+    const interaction = {
+      commandName: 'fg', options: {}, user: {}, deferred: false, replied: false,
+      deferReply: async () => { throw Object.assign(new Error('refused'), { code }); },
+      editReply: async function (p) { this.replied = true; sent.push(p); },
+      reply: async function (p) { this.replied = true; sent.push(p); }
+    };
+    await dispatch(interaction, {
+      dbReady: true, telemetry: { recordCommand: (i, r) => recorded.push(r.outcome) },
+      handle: ({ reply }) => reply.send('42'), log: (...m) => logged.push(m)
+    });
+    return { sent, recorded, logged: logged.length };
+  };
+  assert.deepEqual(await run(40060), { sent: ['42'], recorded: ['ok'], logged: 0 });
+  assert.deepEqual(await run(10062), { sent: [], recorded: ['expired'], logged: 1 });
+  // Already deferred: a second defer is a bug in the caller, so it must still surface.
+  await assert.rejects(deferReply({ deferred: true, deferReply: async () => {
+    throw Object.assign(new Error('again'), { code: 40060 });
+  } }), { code: 40060 });
+});
+
+test('Discord-side reply failures are described without the interaction token', () => {
+  const { describeReplyFailure } = load('./src/dispatcher');
+  const at = (path, extra) => Object.assign(new Error('Service Unavailable'),
+    { method: 'POST', url: 'https://discord.com/api/v10/' + path, ...extra });
+  const line = describeReplyFailure(at('interactions/123/TOKEN/callback', { status: 503 }));
+  assert.equal(line, '503 Service Unavailable (POST interaction 123 callback)');
+  assert.ok(!describeReplyFailure(at('webhooks/1/TOKEN/messages/@original', { status: 404, code: 10062 })).includes('TOKEN'));
+  // Our own bad payloads, ordinary channel sends and plain errors keep the full report.
+  assert.equal(describeReplyFailure(at('interactions/123/TOKEN/callback', { status: 400, code: 50035 })), null);
+  assert.equal(describeReplyFailure(at('channels/1/messages', { status: 503 })), null);
+  assert.equal(describeReplyFailure(undefined), null);
+});
+
 // Load the real interaction listener with fake Discord and provider clients. This checks
 // the path from registered options to a finished reply, including provider failures.
 // The prices and messages here are fixtures. No Discord credentials are needed.

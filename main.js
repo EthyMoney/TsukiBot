@@ -2560,7 +2560,7 @@ async function coinsNotFoundPayload(queries, { interaction = null, command, foot
 
 /** Answers a price request where nothing matched, deferring first because suggestions can take a moment. */
 async function replyCoinsNotFound(interaction, channel, queries, command) {
-  if (interaction && !interaction.deferred && !interaction.replied) await interaction.deferReply();
+  if (interaction && !interaction.deferred && !interaction.replied) await deferReply(interaction);
   const payload = await coinsNotFoundPayload(queries, { interaction, command });
   if (interaction) await interaction.editReply(payload);
   else if (channel) await channel.send(payload);
@@ -2570,7 +2570,7 @@ async function replyCoinsNotFound(interaction, channel, queries, command) {
 async function handleStockButton(interaction) {
   const symbol = stockHint.parseStockButtonId(interaction.customId);
   if (!symbol) return;
-  await interaction.deferReply();
+  await deferReply(interaction);
   await getStocks(symbol, makeResponder(interaction));
 }
 
@@ -3231,7 +3231,7 @@ client.on('guildDelete', guild => {
   The first message is sent via reply/editReply, and any additional messages
   are sent via followUp, so multi-message commands work correctly.
 */
-const { dispatch, makeResponder } = require('./src/dispatcher');
+const { dispatch, makeResponder, deferReply, describeReplyFailure } = require('./src/dispatcher');
 
 /*
   Ticker autocomplete.
@@ -3434,7 +3434,7 @@ async function handleChartExplain(interaction) {
 
   if (!await aiCommandReady(interaction, { needsMarketData: false })) return;
 
-  await interaction.deferReply(interaction.message.flags?.has(MessageFlags.Ephemeral) ? { flags: MessageFlags.Ephemeral } : {});
+  await deferReply(interaction, interaction.message.flags?.has(MessageFlags.Ephemeral) ? { flags: MessageFlags.Ephemeral } : {});
   chartExplanations.set(attachment.id, { pending: true });
   const startedAt = Date.now();
   try {
@@ -3557,7 +3557,7 @@ async function handleUsageCommand(interaction) {
   const { days } = state;
 
   // Reports are read-only aggregate scans and are always private.
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  await deferReply(interaction, { flags: MessageFlags.Ephemeral });
 
   if (!dbReady && !['health', 'revoke', 'dashboard'].includes(sub)) {
     await interaction.editReply('Storage is not ready yet. Retry shortly.');
@@ -3969,14 +3969,14 @@ client.on('interactionCreate', async interaction => {
       // ---- AI: why did a coin move ----
       case 'why':
         if (!await aiCommandReady(interaction)) break;
-        await interaction.deferReply();
+        await deferReply(interaction);
         await explainCoinMove(interaction, opts.getString('coin'));
         break;
 
       // ---- AI: free-form market question ----
       case 'ask':
         if (!await aiCommandReady(interaction)) break;
-        await interaction.deferReply();
+        await deferReply(interaction);
         await answerAsk(interaction, opts.getString('question'));
         break;
 
@@ -4060,7 +4060,7 @@ client.on('interactionCreate', async interaction => {
           break;
         }
         if (!await aiCommandReady(interaction, { needsMarketData: false })) break;
-        await interaction.deferReply();
+        await deferReply(interaction);
         await translateMessage(interaction, opts.getString('text'), targetLanguage);
         break;
       }
@@ -5818,6 +5818,12 @@ process.on('unhandledRejection', err => {
     console.log(pc.yellowBright('CHROMIUM RESTART FAILURE DETECTED!  RESTARTING BOT PROCESS TO FIX...'));
     process.kill(process.pid, 'SIGTERM'); //graceful exit, then pm2 will detect this and restart again
     return; // without this we asked the process to exit and then carried on logging as if it were survivable
+  }
+  // A reply Discord refused (outage, expired interaction) is not a bot bug. One line is enough.
+  const replyFailure = describeReplyFailure(err);
+  if (replyFailure) {
+    console.error(pc.yellow('Discord did not accept an interaction reply: ' + redactSecrets(replyFailure, secretValues())));
+    return;
   }
   console.error(pc.redBright('----------------------------------UNHANDLED REJECTION DETECTED----------------------------------'));
   console.error(redactSecrets(err?.stack || err?.message || String(err), secretValues()));
