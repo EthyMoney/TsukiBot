@@ -11,6 +11,9 @@ common/keys.api.*
 keys.api
 keys.api.*
 *keys*.json
+# Renamed copies such as keys_old.api, and crash dumps, which can contain the keys in memory.
+common/keys*.api*
+/core.[0-9]*
 # Credential material and env files, wherever they land in the tree.
 .env
 .env.*
