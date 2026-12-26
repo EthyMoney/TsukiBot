@@ -427,6 +427,7 @@ if (!hasKeccak) {
 
 // Claude-backed features: prompts and requests, the /ask market tools, and chart explanation helpers.
 const ai = require('./src/ai');
+const { aaveUsdc } = require('./src/aave-usdc');
 const { buildMarketTools, coinFacts, coinFactsText, convertAmount } = require('./src/ai-tools');
 const chartAi = require('./src/ai-chart');
 const coinSuggest = require('./src/coin-suggest');
@@ -2334,6 +2335,7 @@ function aiMarketDeps() {
         next_funding: rate.fundingDatetime || rate.nextFundingDatetime || null
       }));
     },
+    aaveUsdc,
     ethGas: async () => {
       if (!keys.etherscan) return { error: 'Etherscan is not configured.' };
       // The URL carries the Etherscan key, so errors here describe the failure without it.
