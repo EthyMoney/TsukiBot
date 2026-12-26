@@ -5,7 +5,7 @@
  * The market data Claude can look up while answering /ask, and the coin
  * fact sheet /why is written from.
  *
- * Every tool is read-only and reads the same caches the slash commands do.
+ * Every tool is read-only and uses injected market data providers.
  * main.js passes the data access in as `deps`, so nothing here imports the
  * caches, Discord or an API client, and the tools can be exercised in tests
  * with plain objects.
@@ -320,6 +320,19 @@ function buildMarketTools(deps) {
         const rates = await deps.fundingRates(base);
         return rates.length ? { coin: base, rates } : { coin: base, error: 'no funding data found on any exchange' };
       })
+    }),
+
+    betaTool({
+      name: 'get_aave_usdc',
+      description: 'Aave V3 native USDC supply APY and reserve liquidity on Ethereum or Base via Bitpont. ' +
+        'Compare networks with separate calls. Available liquidity does not guarantee a withdrawal.',
+      inputSchema: {
+        type: 'object',
+        properties: { network: { type: 'string', enum: ['ethereum', 'base'] } },
+        required: ['network'],
+        additionalProperties: false
+      },
+      run: safeRun(({ network }) => deps.aaveUsdc(network))
     }),
 
     betaTool({
